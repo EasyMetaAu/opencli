@@ -8,6 +8,7 @@ import {
     requireBrowserUploadSupport,
     setFileInput,
     successResult,
+    unknownResult,
     unsupportedResult,
     validateVideoPublishInput,
     visibleElementScript,
@@ -172,40 +173,102 @@ function normalizeBodyText(text) {
     return String(text || '').replace(/\s+/g, ' ').trim();
 }
 
-const PRIVACY_TEXT = {
-    public: ['public', '公开'],
-    unlisted: ['unlisted', '不公开列出'],
-    private: ['private', '私享', '私密'],
-};
-
-function textMentionsPrivacy(text, privacy) {
-    const normalized = normalizeBodyText(text).toLowerCase();
-    return (PRIVACY_TEXT[privacy] || []).some((label) => normalized.includes(label.toLowerCase()));
+function validYouTubeVideoId(value) {
+    const id = String(value || '');
+    return /^[A-Za-z0-9_-]{11}$/.test(id) ? id : '';
 }
 
-function textMentionsOtherPrivacy(text, privacy) {
-    return Object.keys(PRIVACY_TEXT).some((candidate) => candidate !== privacy && textMentionsPrivacy(text, candidate));
-}
-
-export function classifyYouTubePublishState({ text = '', anchors = [], privacy = 'public' } = {}) {
-    const bodyText = normalizeBodyText(text);
-    if (/sign in|session expired|登录|会话/i.test(bodyText)) {
-        return { error: 'auth', message: 'YouTube login expired during publish' };
+function youtubeVideoId(url) {
+    try {
+        const parsed = new URL(String(url));
+        const host = parsed.hostname.toLowerCase();
+        if (host === 'youtu.be') return validYouTubeVideoId(parsed.pathname.split('/').filter(Boolean)[0]);
+        if (host === 'studio.youtube.com') return validYouTubeVideoId(parsed.pathname.match(/^\/video\/([^/?#]+)/)?.[1]);
+        if (host !== 'youtube.com' && !host.endsWith('.youtube.com')) return '';
+        if (parsed.pathname === '/watch') return validYouTubeVideoId(parsed.searchParams.get('v'));
+        return validYouTubeVideoId(parsed.pathname.match(/^\/(?:shorts|live)\/([^/?#]+)/)?.[1]);
+    } catch {
+        return '';
     }
-    if (/failed|error|try again|copyright|policy|restriction|发布失败|上传失败|版权|违规/i.test(bodyText)) {
-        return { error: 'platform', message: bodyText.slice(0, 500) };
+}
+
+function youtubeUrlsInText(text) {
+    return String(text || '').match(/https?:\/\/(?:www\.)?(?:(?:youtube\.com\/(?:watch\?[^\s"'<>]*v=|(?:shorts|live)\/)|youtu\.be\/)[A-Za-z0-9_-]+|studio\.youtube\.com\/video\/[A-Za-z0-9_-]+)/gi) || [];
+}
+
+function youtubeUrlForVideoId(candidates, videoId) {
+    return candidates.find((candidate) => youtubeVideoId(candidate) === videoId) || '';
+}
+
+export function classifyYouTubePublishState({ text = '', pageText = '', anchors = [], dialogPresent = true, expectedVideoId = '', privacy = 'public' } = {}) {
+    const bodyText = normalizeBodyText(text);
+    if (/sign in|session expired|登录|会话/i.test(normalizeBodyText(pageText || bodyText))) {
+        return { error: 'auth', message: 'YouTube login expired during publish' };
     }
 
     const uploadOnly = /upload complete|processing will begin|上传完成|处理将开始/i.test(bodyText);
-    const publishDone = /video published|published successfully|video is now public|changes saved|video saved|saved successfully|已发布|保存成功|已保存/i.test(bodyText);
+    const finalText = dialogPresent ? bodyText : normalizeBodyText(pageText);
+    const publishDone = /video published|published successfully|video is now public|video saved|saved as (?:public|unlisted|private)|视频已发布|视频已保存|已发布视频|已保存为(?:公开|不公开列出|私享|私密)视频/i.test(finalText);
+    const completionPrivacy = (() => {
+        const match = finalText.match(/(?:video\s+)?(?:published|saved)(?:\s+as)?\s+(public|unlisted|private)|已(?:发布|保存)为(公开|不公开列出|私享|私密)视频/i);
+        const value = (match?.[1] || match?.[2] || '').toLowerCase();
+        if (value === 'private' || value === '私享' || value === '私密') return 'private';
+        if (value === 'unlisted' || value === '不公开列出') return 'unlisted';
+        if (value === 'public' || value === '公开') return 'public';
+        return '';
+    })();
     if (!publishDone) {
+        // Only scan for failure copy while no final receipt exists. The normal
+        // visibility dialog contains generic copyright/policy guidance, which
+        // must not turn a successful save into platform_error.
+        if (/failed|error|try again|copyright|policy|restriction|发布失败|上传失败|版权|违规/i.test(bodyText)) {
+            return { error: 'platform', message: bodyText.slice(0, 500) };
+        }
+        const exactUrl = expectedVideoId && !dialogPresent
+            ? youtubeUrlForVideoId([...anchors, ...youtubeUrlsInText(pageText)], expectedVideoId)
+            : '';
+        if (exactUrl) return { ok: true, url: `https://youtu.be/${expectedVideoId}`, message: 'YouTube publish completed' };
         return uploadOnly ? { pending: true, message: 'YouTube upload complete is not a publish success signal' } : null;
     }
 
-    if (textMentionsOtherPrivacy(bodyText, privacy) && !textMentionsPrivacy(bodyText, privacy)) {
+    if (completionPrivacy && completionPrivacy !== privacy) {
         return { error: 'platform', message: `YouTube publish completed with unexpected visibility; expected ${privacy}` };
     }
-    return { ok: true, url: anchors[0] || '', message: 'YouTube publish completed' };
+    if (!expectedVideoId) return { pending: true, message: 'YouTube reported publish completion without a current-attempt video ID' };
+    return { ok: true, url: `https://youtu.be/${expectedVideoId}`, message: 'YouTube publish completed' };
+}
+
+async function waitForCurrentUploadVideo(page) {
+    const deadline = Date.now() + DIALOG_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+        const receipt = await page.evaluate(`
+            (() => {
+                const dlg = document.querySelector('ytcp-uploads-dialog');
+                if (!dlg) return { present: false, candidates: [] };
+                const nodes = Array.from(dlg.querySelectorAll(
+                    '#share-url, a[href*="youtu.be/"], a[href*="youtube.com/watch"], input, textarea'
+                ));
+                return {
+                    present: true,
+                    candidates: [
+                        ...nodes.map((el) => el.href || el.value || el.textContent || ''),
+                        dlg.textContent || '',
+                    ].filter(Boolean),
+                };
+            })()
+        `);
+        if (!receipt?.present) {
+            throwPublishFailure(PUBLISH_ERROR_CODES.uploadFailed, 'YouTube upload dialog closed before the current video ID was captured');
+        }
+        for (const candidate of receipt.candidates || []) {
+            for (const url of [candidate, ...youtubeUrlsInText(candidate)]) {
+                const videoId = youtubeVideoId(url);
+                if (videoId) return { videoId, url: `https://youtu.be/${videoId}` };
+            }
+        }
+        await page.wait({ time: POLL_MS / 1000 });
+    }
+    throwPublishFailure(PUBLISH_ERROR_CODES.uploadFailed, 'YouTube upload dialog did not expose the current video ID before timeout');
 }
 
 /**
@@ -275,27 +338,30 @@ async function clickAndVerifyYouTubeRadio(page, { nameSelectors = [], labels = [
         (() => {
             ${visibleElementScript()}
             function isChecked(el) {
+                const checkedAttr = el.getAttribute('checked');
                 return el.checked === true
                     || el.getAttribute('aria-checked') === 'true'
-                    || el.getAttribute('checked') === 'true'
-                    || el.hasAttribute('checked')
+                    || checkedAttr === ''
+                    || checkedAttr === 'true'
                     || el.classList?.contains('iron-selected')
                     || el.classList?.contains('checked');
             }
+            const dialog = document.querySelector('ytcp-uploads-dialog');
+            const root = dialog || document;
             // Pass 0: stable name attribute — survives UI copy / i18n changes.
             // Do NOT gate on isVisible: YouTube's Polymer radios (made-for-kids,
-            // privacy) are laid out at rect 0×0 for a while after the step loads
-            // but are fully clickable — a name hit IS the target, so trust it.
+            // privacy) can be laid out at rect 0×0 while the step loads. Return
+            // the scoped selector so page.click can use a native CDP click as
+            // soon as the radio has a real box, with its built-in JS fallback.
             for (const sel of nameSelectors) {
-                const el = document.querySelector(sel);
+                const el = root.querySelector(sel);
                 if (el) {
-                    el.click();
-                    return { ok: true, via: 'attr', sel, checked: isChecked(el) };
+                    return { ok: true, via: 'attr', sel, targetSelector: dialog ? 'ytcp-uploads-dialog ' + sel : sel };
                 }
             }
             // Pass 1: human-label substring fallback (legacy behavior).
             const wanted = labels.map((label) => String(label).toLowerCase());
-            const candidates = Array.from(document.querySelectorAll('tp-yt-paper-radio-button, ytcp-radio-button, [role="radio"], label'));
+            const candidates = Array.from(root.querySelectorAll('tp-yt-paper-radio-button, ytcp-radio-button, [role="radio"], label'));
             for (const el of candidates) {
                 const text = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
                 if (!text || text.length > 240 || !isVisible(el)) continue;
@@ -314,26 +380,45 @@ async function clickAndVerifyYouTubeRadio(page, { nameSelectors = [], labels = [
         throwPublishFailure(PUBLISH_ERROR_CODES.platformError, result?.message || `YouTube ${settingName} radio was not found`);
     }
 
-    await page.wait({ time: 0.3 });
+    if (result.via === 'attr') {
+        try {
+            // A background Studio tab can report every Polymer control at
+            // rect 0x0. Bring it forward first so BasePage.click can dispatch
+            // a real CDP mouse event instead of falling back to synthetic
+            // el.click(), which updates aria state but may not commit YouTube's
+            // internal visibility model.
+            await page.cdp?.('Page.bringToFront', {});
+            await page.wait({ time: 0.3 });
+            await page.click(result.targetSelector);
+        } catch (error) {
+            throwPublishFailure(PUBLISH_ERROR_CODES.platformError, `YouTube ${settingName} radio click failed: ${error?.message || error}`);
+        }
+    }
+
+    await page.wait({ time: 0.8 });
     const verified = await page.evaluateWithArgs(`
         (() => {
             function radioSelected(el) {
                 const nodes = [el, el.closest?.('[role="radio"]'), el.querySelector?.('[role="radio"]'), el.querySelector?.('input[type="radio"]')].filter(Boolean);
-                return nodes.some((node) => node.checked === true
-                    || node.getAttribute?.('aria-checked') === 'true'
-                    || node.getAttribute?.('checked') === 'true'
-                    || node.hasAttribute?.('checked')
-                    || node.classList?.contains('iron-selected')
-                    || node.classList?.contains('checked'));
+                return nodes.some((node) => {
+                    const checkedAttr = node.getAttribute?.('checked');
+                    return node.checked === true
+                        || node.getAttribute?.('aria-checked') === 'true'
+                        || checkedAttr === ''
+                        || checkedAttr === 'true'
+                        || node.classList?.contains('iron-selected')
+                        || node.classList?.contains('checked');
+                });
             }
+            const root = document.querySelector('ytcp-uploads-dialog') || document;
             // Confirm by name attribute first — the reliable read-back.
             for (const sel of nameSelectors) {
-                const el = document.querySelector(sel);
+                const el = root.querySelector(sel);
                 if (el && radioSelected(el)) return { ok: true, via: 'attr', sel };
             }
             // Fall back to human-label match.
             const wanted = labels.map((label) => String(label).toLowerCase());
-            const candidates = Array.from(document.querySelectorAll('tp-yt-paper-radio-button, ytcp-radio-button, [role="radio"], label'));
+            const candidates = Array.from(root.querySelectorAll('tp-yt-paper-radio-button, ytcp-radio-button, [role="radio"], label'));
             for (const el of candidates) {
                 const text = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
                 if (!text || text.length > 240) continue;
@@ -456,6 +541,7 @@ async function advanceToPrivacyStep(page, {
     // budget to reach REVIEW at all, then the full budget once the final step is
     // confirmed and the wait is genuinely YouTube-side processing.
     let sawReview = false;
+    let privacySelected = false;
     let lastStep = '';
     let lastProbe = null;
     let ticks = 0;
@@ -473,8 +559,22 @@ async function advanceToPrivacyStep(page, {
         // REVIEW, or a privacy radio already mounted (even at 0×0), both mean
         // the final step is up and the remaining wait is server-side processing.
         if (probe.step === 'REVIEW' || probe.privacyPresent) sawReview = true;
+        // YouTube often mounts the privacy radios at rect 0x0 for the whole
+        // REVIEW step. Their stable name attributes are still clickable, so
+        // select as soon as they exist and verify the actual checked state.
+        // Do not treat checked="false" as selected.
+        if (privacyRadio && probe.privacyPresent && !privacySelected) {
+            const selected = await clickAndVerifyYouTubeRadio(page, { ...privacyRadio, required: false }).catch(() => null);
+            if (selected?.ok) privacySelected = true;
+        }
+        // Keep the processing budget until Save/Publish is enabled. Returning
+        // immediately after the radio click would hand a still-disabled button
+        // to clickPublish's much shorter tail budget.
+        if (privacySelected && probe.doneFound && !probe.doneDisabled) {
+            return { ...probe, privacySelected: true };
+        }
         // Reached the final step: the privacy radios are on screen.
-        if (probe.privacyReady) return probe;
+        if (!privacyRadio && probe.privacyReady) return probe;
 
         // Log sparsely (every ~10 ticks) so the tail shows where it's stuck.
         if (ticks % 10 === 0) {
@@ -555,7 +655,7 @@ async function goThroughChecks(page, privacy, { budgetMs = DEFAULT_NEXT_BUDGET_M
     const reached = await advanceToPrivacyStep(page, { budgetMs, reachReviewMs, privacyRadio });
     // The rescue path already clicked and verified the radio; re-clicking would
     // toggle nothing but wastes a round-trip, so skip it.
-    if (reached?.privacyRescued) return;
+    if (reached?.privacySelected || reached?.privacyRescued) return;
     await clickAndVerifyYouTubeRadio(page, { ...privacyRadio, required: true });
 }
 
@@ -584,22 +684,28 @@ async function clickPublish(page) {
     throwPublishFailure(PUBLISH_ERROR_CODES.platformError, `YouTube publish/save button (#done-button) was not clickable (${last?.reason || 'unknown'})`);
 }
 
-async function waitForYouTubePublishResult(page, privacy) {
+async function waitForYouTubePublishResult(page, privacy, expectedVideoId) {
     const deadline = Date.now() + PUBLISH_TIMEOUT_MS;
     while (Date.now() < deadline) {
         const result = await page.evaluateWithArgs(`
             (() => {
-                const text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
-                const anchors = Array.from(document.querySelectorAll('a[href*="watch?v="], a[href*="youtu.be/"]')).map((a) => a.href).filter(Boolean);
-                return { text, anchors, privacy };
+                const pageText = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim();
+                const dlg = document.querySelector('ytcp-uploads-dialog');
+                const text = (dlg?.textContent || '').replace(/\\s+/g, ' ').trim();
+                const root = dlg || document;
+                const anchors = [
+                        ...Array.from(root.querySelectorAll('a[href]')).map((a) => a.href),
+                    ...Array.from(root.querySelectorAll('input, textarea')).map((el) => el.value),
+                ].filter(Boolean);
+                return { text, pageText, anchors, dialogPresent: !!dlg, expectedVideoId, privacy };
             })()
-        `, { privacy });
+        `, { privacy, expectedVideoId });
         const state = classifyYouTubePublishState(result);
         if (state?.ok) return state;
         classifyPlatformFailure(PLATFORM, DOMAIN, state, 'YouTube publish failed');
         await page.wait({ time: POLL_MS / 1000 });
     }
-    throwPublishFailure(PUBLISH_ERROR_CODES.platformError, 'YouTube publish/save clicked but final publish state was not confirmed before timeout; check YouTube Studio manually.');
+    return { unknown: true, message: 'YouTube publish/save clicked but the current video ID was not confirmed before timeout; check YouTube Studio manually.' };
 }
 
 export const publishCommand = cli({
@@ -640,6 +746,7 @@ export const publishCommand = cli({
         await openUploadDialog(page);
         await setFileInput(page, [input.videoPath], FILE_SELECTORS, PLATFORM);
         await waitForDetailsDialog(page);
+        const currentUpload = await waitForCurrentUploadVideo(page);
 
         const description = buildDescriptionWithTags(input.description, input.tags);
         await fillYouTubeDetails(page, input.title, description);
@@ -649,7 +756,8 @@ export const publishCommand = cli({
             budgetMs: computeNextBudgetMs({ timeoutSec: kwargs.timeout, elapsedMs: Date.now() - startedAt }),
         });
         await clickPublish(page);
-        const publishResult = await waitForYouTubePublishResult(page, input.privacy);
+        const publishResult = await waitForYouTubePublishResult(page, input.privacy, currentUpload.videoId);
+        if (publishResult.unknown) return unknownResult(PLATFORM, publishResult.message);
 
         return successResult(PLATFORM, publishResult.message || 'YouTube publish completed', {
             url: publishResult.url || '',
@@ -668,5 +776,6 @@ export const __test__ = {
     goThroughChecks,
     clickAndVerifyYouTubeRadio,
     classifyYouTubePublishState,
+    waitForCurrentUploadVideo,
     waitForYouTubePublishResult,
 };

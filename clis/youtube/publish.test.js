@@ -49,12 +49,13 @@ describe('youtube publish adapter', () => {
         // element to be laid out.
         const evaluateWithArgsResults = [
             true, // presence probe: nameSelector found in DOM
-            { ok: true, via: 'attr', sel: '[name="VIDEO_MADE_FOR_KIDS_NOT_MFK"]', checked: true }, // click pass
+            { ok: true, via: 'attr', sel: '[name="VIDEO_MADE_FOR_KIDS_NOT_MFK"]', targetSelector: 'ytcp-uploads-dialog [name="VIDEO_MADE_FOR_KIDS_NOT_MFK"]' }, // locate pass
             { ok: true, via: 'attr', sel: '[name="VIDEO_MADE_FOR_KIDS_NOT_MFK"]' }, // verify pass
         ];
         const page = {
             async evaluate() { return { ok: false }; },
             async evaluateWithArgs() { return evaluateWithArgsResults.shift(); },
+            async click() {},
             async wait() {},
         };
         await expect(__test__.chooseNotMadeForKids(page, false)).resolves.toMatchObject({ ok: true, via: 'attr' });
@@ -70,18 +71,72 @@ describe('youtube publish adapter', () => {
     it('selects a radio via its stable name attribute and confirms via read-back', async () => {
         // First evaluateWithArgs = click pass (attr hit); second = verify pass (aria-checked read-back).
         const results = [
-            { ok: true, via: 'attr', sel: '[name="PUBLIC"]', checked: true },
+            { ok: true, via: 'attr', sel: '[name="PUBLIC"]', targetSelector: 'ytcp-uploads-dialog [name="PUBLIC"]' },
             { ok: true, via: 'attr', sel: '[name="PUBLIC"]' },
         ];
+        const clicks = [];
+        const cdpCalls = [];
         const page = {
             async evaluate() { return { ok: false }; },
             async evaluateWithArgs() { return results.shift(); },
+            async cdp(method) { cdpCalls.push(method); },
+            async click(selector) { clicks.push(selector); },
             async wait() {},
         };
         await expect(__test__.clickAndVerifyYouTubeRadio(
             page,
             { nameSelectors: ['[name="PUBLIC"]'], labels: ['Public'], settingName: 'privacy', required: true },
         )).resolves.toMatchObject({ ok: true, via: 'attr' });
+        expect(cdpCalls).toEqual(['Page.bringToFront']);
+        expect(clicks).toEqual(['ytcp-uploads-dialog [name="PUBLIC"]']);
+    });
+
+    it('does not treat checked="false" attribute presence as a confirmed radio selection', async () => {
+        const scripts = [];
+        const results = [
+            { ok: true, via: 'attr', sel: '[name="UNLISTED"]', targetSelector: 'ytcp-uploads-dialog [name="UNLISTED"]' },
+            { ok: false, message: 'privacy radio selection could not be confirmed after click' },
+        ];
+        const page = {
+            async evaluateWithArgs(script) { scripts.push(script); return results.shift(); },
+            async click() {},
+            async wait() {},
+        };
+
+        await expect(__test__.clickAndVerifyYouTubeRadio(
+            page,
+            { nameSelectors: ['[name="UNLISTED"]'], labels: ['Unlisted'], settingName: 'privacy', required: true },
+        )).rejects.toMatchObject({ code: 'platform_error' });
+        expect(scripts.join('\n')).not.toContain("hasAttribute?.('checked')");
+        expect(scripts.join('\n')).not.toContain("hasAttribute('checked')");
+        expect(scripts.join('\n')).toContain("checkedAttr === 'true'");
+    });
+
+    it('selects a rect-0 privacy radio as soon as it mounts, then waits for Done to enable', async () => {
+        const steps = [
+            { present: true, step: 'REVIEW', privacyPresent: true, privacyReady: false, doneFound: true, doneDisabled: true },
+            { present: true, step: 'REVIEW', privacyPresent: true, privacyReady: false, doneFound: true, doneDisabled: false },
+        ];
+        const radioResults = [
+            { ok: true, via: 'attr', sel: '[name="UNLISTED"]', targetSelector: 'ytcp-uploads-dialog [name="UNLISTED"]' },
+            { ok: true, via: 'attr', sel: '[name="UNLISTED"]' },
+        ];
+        let probes = 0;
+        const page = {
+            async evaluate(script) {
+                if (/workflow-step/.test(script)) return steps[Math.min(probes++, steps.length - 1)];
+                return { ok: false, reason: 'disabled' };
+            },
+            async evaluateWithArgs() { return radioResults.shift(); },
+            async click() {},
+            async wait() {},
+        };
+        const privacyRadio = { nameSelectors: ['[name="UNLISTED"]'], labels: ['Unlisted'], settingName: 'privacy' };
+
+        await expect(__test__.advanceToPrivacyStep(page, { budgetMs: 1_000, privacyRadio }))
+            .resolves.toMatchObject({ privacySelected: true, doneDisabled: false });
+        expect(probes).toBe(2);
+        expect(radioResults).toHaveLength(0);
     });
 
     it('pages until the privacy radios appear (on the REVIEW step), waiting out processing', async () => {
@@ -224,6 +279,7 @@ describe('youtube publish adapter', () => {
             },
             // Both the click pass and the aria-checked verify pass go through here.
             async evaluateWithArgs() { return radioResult; },
+            async click() {},
             async wait() {},
             async screenshot() {},
         });
@@ -243,9 +299,60 @@ describe('youtube publish adapter', () => {
         await expect(__test__.waitForYouTubePublishResult(pageReturning({ text: 'publish failed', anchors: [] }), 'public')).rejects.toMatchObject({ code: 'platform_error' });
     });
 
-    it('does not treat upload-complete text as publish success and detects privacy mismatch', () => {
+    it('requires a current-attempt URL instead of a generic save message or historical video', () => {
+        const historicalId = 'T_VjY0g0jKs';
+        const historicalUrl = `https://www.youtube.com/watch?v=${historicalId}`;
+        const currentId = 'abcdefghijk';
+
         expect(__test__.classifyYouTubePublishState({ text: 'Upload complete. Processing will begin shortly.', privacy: 'public' })).toMatchObject({ pending: true });
+        expect(__test__.classifyYouTubePublishState({ text: 'Changes saved', pageText: 'Changes saved', anchors: [historicalUrl], dialogPresent: false, expectedVideoId: currentId, privacy: 'unlisted' })).toBeNull();
         expect(__test__.classifyYouTubePublishState({ text: 'Video published Private', privacy: 'public' })).toMatchObject({ error: 'platform' });
-        expect(__test__.classifyYouTubePublishState({ text: 'Video published Public', privacy: 'public', anchors: ['https://youtu.be/x'] })).toMatchObject({ ok: true, url: 'https://youtu.be/x' });
+        expect(__test__.classifyYouTubePublishState({ text: 'Video published Unlisted', expectedVideoId: currentId, privacy: 'unlisted' })).toMatchObject({ ok: true, url: 'https://youtu.be/abcdefghijk' });
+        expect(__test__.classifyYouTubePublishState({ text: '已保存为私享视频 公开范围 不公开列出 公开 版权', expectedVideoId: currentId, privacy: 'unlisted' })).toMatchObject({ error: 'platform', message: expect.stringContaining('unexpected visibility') });
+        expect(__test__.classifyYouTubePublishState({ text: '已保存为不公开列出视频 公开范围 私享 公开 版权', expectedVideoId: currentId, privacy: 'unlisted' })).toMatchObject({ ok: true, url: 'https://youtu.be/abcdefghijk' });
+        expect(__test__.classifyYouTubePublishState({ pageText: 'Changes saved', anchors: [historicalUrl, 'https://youtu.be/abcdefghijk'], dialogPresent: false, expectedVideoId: currentId, privacy: 'unlisted' })).toMatchObject({ ok: true, url: 'https://youtu.be/abcdefghijk' });
+        expect(__test__.classifyYouTubePublishState({ pageText: 'Channel content', anchors: ['https://studio.youtube.com/video/abcdefghijk/edit'], dialogPresent: false, expectedVideoId: currentId, privacy: 'unlisted' })).toMatchObject({ ok: true, url: 'https://youtu.be/abcdefghijk' });
+    });
+
+    it('binds the publish receipt to the current upload dialog video ID', async () => {
+        let evaluated = '';
+        const page = {
+            async evaluateWithArgs(script, args) {
+                evaluated = script;
+                return {
+                    text: 'Video published Unlisted',
+                    pageText: 'Changes saved',
+                    anchors: [
+                        'https://www.youtube.com/watch?v=T_VjY0g0jKs',
+                        'https://youtu.be/abcdefghijk',
+                    ],
+                    dialogPresent: false,
+                    expectedVideoId: args.expectedVideoId,
+                    privacy: args.privacy,
+                };
+            },
+            async wait() {},
+        };
+
+        await expect(__test__.waitForYouTubePublishResult(page, 'unlisted', 'abcdefghijk'))
+            .resolves.toMatchObject({ ok: true, url: 'https://youtu.be/abcdefghijk' });
+        expect(evaluated).toContain("document.querySelector('ytcp-uploads-dialog')");
+        expect(evaluated).toContain('const root = dlg || document');
+    });
+
+    it('captures the current upload ID from the scoped share URL before publish', async () => {
+        let evaluated = '';
+        const page = {
+            async evaluate(script) {
+                evaluated = script;
+                return { present: true, candidates: ['https://youtu.be/abcdefghijk'] };
+            },
+            async wait() {},
+        };
+
+        await expect(__test__.waitForCurrentUploadVideo(page))
+            .resolves.toEqual({ videoId: 'abcdefghijk', url: 'https://youtu.be/abcdefghijk' });
+        expect(evaluated).toContain("document.querySelector('ytcp-uploads-dialog')");
+        expect(evaluated).toContain("'#share-url");
     });
 });
