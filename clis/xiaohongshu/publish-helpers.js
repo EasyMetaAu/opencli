@@ -433,8 +433,8 @@ export async function waitForEditForm(page, maxWaitMs = 10_000) {
  * Trigger publish / save-draft on the creator-center editor.
  *
  * Path 1: click the real button inside `<xhs-publish-btn>`'s retained `_sr`
- * shadow-root reference. Focusing the button first also commits/closes editor
- * popovers (for example the inline # topic suggestions) before submission.
+ * shadow-root reference. Focusing the button first commits editor state before
+ * submission.
  * Path 2: invoke the web-component instance methods for older page variants.
  * Path 3: legacy text-match click on visible <button>/[role=button].
  *
@@ -442,16 +442,6 @@ export async function waitForEditForm(page, maxWaitMs = 10_000) {
  * draft fallbacks / error reporting on top.
  */
 export async function invokePublishAction(page, { isDraft, labels }) {
-    // A raw # query can leave the topic suggestion popover open. Escape closes
-    // that transient UI without changing the editor content.
-    if (typeof page.pressKey === 'function') {
-        try {
-            await page.pressKey('Escape');
-            await page.wait?.({ time: 0.2 });
-        }
-        catch { /* best-effort; the button path still has its own postcondition */ }
-    }
-
     const invokeResult = await page.evaluate(`
       (async cfg => {
         const { isDraftMode, publishNames, draftNames, labels, preferNativeClick } = cfg;

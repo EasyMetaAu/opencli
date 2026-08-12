@@ -708,7 +708,7 @@ describe('xiaohongshu publish', () => {
             },
         ]);
     });
-    it('fails typed when XHS does not render the topic chip marker after Enter', async () => {
+    it('logs and continues when XHS does not render the topic chip marker after Enter', async () => {
         const cmd = getRegistry().get('xiaohongshu/publish');
         expect(cmd?.func).toBeTypeOf('function');
         const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-xhs-publish-'));
@@ -753,28 +753,36 @@ describe('xiaohongshu publish', () => {
                     ? { ok: true, sel: '[contenteditable="true"][placeholder*="标题"]', kind: 'contenteditable', actual: '话题失败标题' }
                     : { ok: true, sel: '[contenteditable="true"][class*="content"]', kind: 'contenteditable', actual: '话题失败正文' };
             }
-            if (code.includes('labels.some')) {
-                throw new Error('publish button should not be clicked after topic postcondition failure');
-            }
+            if (code.includes('labels.some'))
+                return { ok: true, via: 'click', text: '发布' };
+            if (code.includes('for (const el of document.querySelectorAll'))
+                return '发布成功';
             throw new Error(`Unhandled evaluate call: ${code.slice(0, 120)}`);
         }, {
             insertText,
             pressKey,
         });
 
-        await expect(cmd.func(page, {
-            title: '话题失败标题',
-            content: '话题失败正文',
-            images: imagePath,
-            topics: '不存在的话题',
-            draft: false,
-        })).rejects.toBeInstanceOf(CommandExecutionError);
-        // We still typed and accepted the suggestion, but the postcondition
-        // check rejected the result before the publish button was clicked.
-        expect(insertText).toHaveBeenCalledWith('#不存在的话题');
-        expect(pressKey).toHaveBeenCalledWith('Enter');
+        const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+        try {
+            const result = await cmd.func(page, {
+                title: '话题失败标题',
+                content: '话题失败正文',
+                images: imagePath,
+                topics: '不存在的话题',
+                draft: false,
+            });
+            expect(result[0].detail).not.toContain('话题: 不存在的话题');
+            expect(insertText).toHaveBeenCalledWith('#不存在的话题');
+            expect(pressKey).toHaveBeenCalledWith('Enter');
+            expect(pressKey).not.toHaveBeenCalledWith('Escape');
+            expect(stderr).toHaveBeenCalledWith(expect.stringContaining('Could not attach topic "不存在的话题"'));
+        }
+        finally {
+            stderr.mockRestore();
+        }
     });
-    it('does not accept a pre-existing topic marker as proof of a new attached topic', async () => {
+    it('does not report a pre-existing topic marker as a newly attached topic', async () => {
         const cmd = getRegistry().get('xiaohongshu/publish');
         expect(cmd?.func).toBeTypeOf('function');
         const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opencli-xhs-publish-'));
@@ -798,7 +806,7 @@ describe('xiaohongshu publish', () => {
             if (code.includes('node.isContentEditable') && code.includes('selectNodeContents'))
                 return true;
             // Existing marker before selection, but Enter does not attach a new
-            // entity; count remains unchanged and must fail.
+            // entity; count remains unchanged and must not be reported as added.
             if (code.includes('__opencli_xhs_topic_marker_count')) {
                 return 1;
             }
@@ -819,22 +827,31 @@ describe('xiaohongshu publish', () => {
                     ? { ok: true, sel: '[contenteditable="true"][placeholder*="标题"]', kind: 'contenteditable', actual: '已有话题标题' }
                     : { ok: true, sel: '[contenteditable="true"][class*="content"]', kind: 'contenteditable', actual: '已有话题正文 #AI[话题]' };
             }
-            if (code.includes('labels.some')) {
-                throw new Error('publish button should not be clicked after topic postcondition failure');
-            }
+            if (code.includes('labels.some'))
+                return { ok: true, via: 'click', text: '发布' };
+            if (code.includes('for (const el of document.querySelectorAll'))
+                return '发布成功';
             throw new Error(`Unhandled evaluate call: ${code.slice(0, 120)}`);
         }, {
             insertText,
             pressKey,
         });
 
-        await expect(cmd.func(page, {
-            title: '已有话题标题',
-            content: '已有话题正文 #AI[话题]',
-            images: imagePath,
-            topics: 'AI',
-            draft: false,
-        })).rejects.toBeInstanceOf(CommandExecutionError);
+        const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+        try {
+            const result = await cmd.func(page, {
+                title: '已有话题标题',
+                content: '已有话题正文 #AI[话题]',
+                images: imagePath,
+                topics: 'AI',
+                draft: false,
+            });
+            expect(result[0].detail).not.toContain('话题: AI');
+            expect(stderr).toHaveBeenCalledWith(expect.stringContaining('Could not attach topic "AI"'));
+        }
+        finally {
+            stderr.mockRestore();
+        }
     });
 });
 

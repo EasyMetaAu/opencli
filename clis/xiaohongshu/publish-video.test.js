@@ -394,6 +394,7 @@ describe('xiaohongshu publish-video', () => {
             expect(result[0]).toMatchObject({ ok: true, status: 'success' });
             expect(result[0].message).not.toContain('话题: DictoGo');
             expect(stderr).toHaveBeenCalledWith(expect.stringContaining('Could not attach topic "DictoGo"'));
+            expect(page.pressKey).not.toHaveBeenCalledWith('Escape');
         }
         finally {
             stderr.mockRestore();
