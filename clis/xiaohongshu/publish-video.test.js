@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { ArgumentError, CliError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
-import { invokePublishAction } from './publish-helpers.js';
+import { invokePublishAction, topicMarkerCountScript } from './publish-helpers.js';
 import { __test__ } from './publish-video.js';
 
 // A page mock whose evaluate() branches on the JS source string, mirroring
@@ -89,6 +89,24 @@ function happyPathRouter({ titleActual = '视频标题', bodyActual = '视频正
 }
 
 describe('xiaohongshu publish-video', () => {
+    it('recognizes the current data-topic entity even when its marker is hidden from innerText', () => {
+        const topicLink = {
+            getAttribute: (name) => name === 'data-topic' ? JSON.stringify({ id: '1', name: 'DictoGo' }) : null,
+        };
+        const editor = {
+            offsetParent: {},
+            isContentEditable: true,
+            innerText: '#DictoGo',
+            textContent: '#DictoGo[话题]#',
+            querySelectorAll: (selector) => selector === 'a[data-topic]' ? [topicLink] : [],
+        };
+        const document = { querySelectorAll: (selector) => selector === '.body' ? [editor] : [] };
+
+        const count = Function('document', `return (${topicMarkerCountScript('DictoGo', ['.body'])})`)(document);
+
+        expect(count).toBe(1);
+    });
+
     it('focuses and clicks the real shadow publish button before using method fallback', async () => {
         const focus = vi.fn();
         const click = vi.fn();
@@ -122,6 +140,38 @@ describe('xiaohongshu publish-video', () => {
         expect(focus).toHaveBeenCalledOnce();
         expect(click).toHaveBeenCalledOnce();
         expect(method).not.toHaveBeenCalled();
+    });
+
+    it('uses a native coordinate click for the current shadow publish button', async () => {
+        const button = {
+            innerText: '发布',
+            offsetParent: {},
+            disabled: false,
+            getAttribute: vi.fn().mockReturnValue('false'),
+            getBoundingClientRect: () => ({ left: 10, top: 20, width: 120, height: 40 }),
+            focus: vi.fn(),
+            click: vi.fn(),
+        };
+        const host = {
+            offsetParent: {},
+            getBoundingClientRect: () => ({ width: 900, height: 90 }),
+            _sr: { querySelectorAll: () => [button] },
+        };
+        const document = { querySelectorAll: (selector) => selector === 'xhs-publish-btn' ? [host] : [] };
+        const nativeClick = vi.fn().mockResolvedValue(undefined);
+        const page = {
+            evaluate: vi.fn((code) => Function('document', 'requestAnimationFrame', `return (${code})`)(
+                document,
+                (callback) => callback(),
+            )),
+            nativeClick,
+        };
+
+        const result = await invokePublishAction(page, { isDraft: false, labels: ['发布', '发布笔记'] });
+
+        expect(nativeClick).toHaveBeenCalledWith(70, 40);
+        expect(button.click).not.toHaveBeenCalled();
+        expect(result).toMatchObject({ ok: true, via: 'shadow-native-click', text: '发布' });
     });
 
     it('registers with the video positional first and the shared publish columns', () => {

@@ -265,14 +265,28 @@ export function topicMarkerCountScript(topic, bodySelectors) {
     return `
     ((topicName, selectors) => {
       const __opencli_xhs_topic_marker_count = true;
-      const marker = '#' + topicName + '[话题]';
       const editor = selectors
         .map(sel => Array.from(document.querySelectorAll(sel)))
         .flat()
         .find(node => node && node.offsetParent !== null && node.isContentEditable);
-      if (!editor || !marker) return 0;
-      const text = editor.innerText || editor.textContent || '';
+      if (!editor || !topicName) return 0;
+
+      // Current Creator Center stores selected topics as TipTap atoms rendered
+      // as <a data-topic='{"name":"..."}'>. The [话题] marker is now hidden,
+      // so innerText no longer proves that a real topic entity exists.
       let count = 0;
+      for (const link of editor.querySelectorAll('a[data-topic]')) {
+        let data = null;
+        try { data = JSON.parse(link.getAttribute('data-topic') || 'null'); } catch {}
+        const name = String(data?.name || data?.value || '').trim();
+        if (name === topicName) count += 1;
+      }
+      if (count > 0) return count;
+
+      // Compatibility fallback for older editor variants. textContent includes
+      // the hidden marker whereas innerText deliberately omits it.
+      const marker = '#' + topicName + '[话题]';
+      const text = editor.textContent || editor.innerText || '';
       let index = text.indexOf(marker);
       while (index !== -1) {
         count += 1;
@@ -431,9 +445,19 @@ export async function waitForEditForm(page, maxWaitMs = 10_000) {
  * draft fallbacks / error reporting on top.
  */
 export async function invokePublishAction(page, { isDraft, labels }) {
-    return page.evaluate(`
+    // A raw # query can leave the topic suggestion popover open. Escape closes
+    // that transient UI without changing the editor content.
+    if (typeof page.pressKey === 'function') {
+        try {
+            await page.pressKey('Escape');
+            await page.wait?.({ time: 0.2 });
+        }
+        catch { /* best-effort; the button path still has its own postcondition */ }
+    }
+
+    const invokeResult = await page.evaluate(`
       (async cfg => {
-        const { isDraftMode, publishNames, draftNames, labels } = cfg;
+        const { isDraftMode, publishNames, draftNames, labels, preferNativeClick } = cfg;
         const isVisible = (el) => {
           if (!el || el.offsetParent === null) return false;
           const rect = el.getBoundingClientRect();
@@ -456,6 +480,16 @@ export async function invokePublishAction(page, { isDraft, labels }) {
             ) {
               btn.focus();
               await new Promise(resolve => requestAnimationFrame(() => resolve()));
+              if (preferNativeClick) {
+                const rect = btn.getBoundingClientRect();
+                return {
+                  ok: true,
+                  via: 'shadow-target',
+                  text,
+                  x: rect.left + rect.width / 2,
+                  y: rect.top + rect.height / 2,
+                };
+              }
               btn.click();
               return { ok: true, via: 'shadow-click', text };
             }
@@ -498,6 +532,18 @@ export async function invokePublishAction(page, { isDraft, labels }) {
         publishNames: PUBLISH_METHOD_NAMES,
         draftNames: DRAFT_METHOD_NAMES,
         labels,
+        preferNativeClick: typeof page.nativeClick === 'function',
     })})
     `);
+
+    if (invokeResult?.via === 'shadow-target') {
+        try {
+            await page.nativeClick(invokeResult.x, invokeResult.y);
+            return { ok: true, via: 'shadow-native-click', text: invokeResult.text };
+        }
+        catch (error) {
+            throw new CommandExecutionError(`Could not click the real Xiaohongshu publish button: ${error && error.message || error}`);
+        }
+    }
+    return invokeResult;
 }
