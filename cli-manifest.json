@@ -44061,7 +44061,8 @@
     "type": "js",
     "modulePath": "youtube/publish.js",
     "sourceFile": "youtube/publish.js",
-    "navigateBefore": "https://studio.youtube.com"
+    "navigateBefore": "https://studio.youtube.com",
+    "defaultWindowMode": "foreground"
   },
   {
     "site": "youtube",

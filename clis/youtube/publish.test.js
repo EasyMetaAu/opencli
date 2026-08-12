@@ -110,10 +110,11 @@ describe('youtube publish adapter', () => {
         expect(scripts.join('\n')).toContain("checkedAttr === 'true'");
     });
 
-    it('selects a rect-0 privacy radio as soon as it mounts, then waits for Done to enable', async () => {
+    it('waits for a real privacy-radio box before selecting, then waits for Done to enable', async () => {
         const steps = [
             { present: true, step: 'REVIEW', privacyPresent: true, privacyReady: false, doneFound: true, doneDisabled: true },
-            { present: true, step: 'REVIEW', privacyPresent: true, privacyReady: false, doneFound: true, doneDisabled: false },
+            { present: true, step: 'REVIEW', privacyPresent: true, privacyReady: true, doneFound: true, doneDisabled: true },
+            { present: true, step: 'REVIEW', privacyPresent: true, privacyReady: true, doneFound: true, doneDisabled: false },
         ];
         const radioResults = [
             { ok: true, via: 'attr', sel: '[name="UNLISTED"]', targetSelector: 'ytcp-uploads-dialog [name="UNLISTED"]' },
@@ -133,7 +134,7 @@ describe('youtube publish adapter', () => {
 
         await expect(__test__.advanceToPrivacyStep(page, { budgetMs: 1_000, privacyRadio }))
             .resolves.toMatchObject({ privacySelected: true, doneDisabled: false });
-        expect(probes).toBe(2);
+        expect(probes).toBe(3);
         expect(radioResults).toHaveLength(0);
     });
 
@@ -269,27 +270,39 @@ describe('youtube publish adapter', () => {
             .rejects.toMatchObject({ code: 'platform_error', message: expect.stringContaining('raise --timeout') });
     });
 
-    it('rescues a rect-0 privacy radio at the budget edge only when read-back confirms', async () => {
-        const makePage = (radioResult) => ({
+    it('never accepts a rect-0 privacy radio even when a synthetic read-back would confirm it', async () => {
+        let radioCalls = 0;
+        const page = {
             async evaluate(script) {
                 if (/workflow-step/.test(script)) return { present: true, step: 'REVIEW', privacyReady: false, privacyPresent: true };
                 return { ok: false, reason: 'disabled' };
             },
-            // Both the click pass and the aria-checked verify pass go through here.
-            async evaluateWithArgs() { return radioResult; },
+            async evaluateWithArgs() { radioCalls += 1; return { ok: true, via: 'attr', sel: '[name="PUBLIC"]' }; },
             async click() {},
             async wait() {},
             async screenshot() {},
-        });
+        };
         const privacyRadio = { nameSelectors: ['[name="PUBLIC"]'], labels: ['Public'], settingName: 'privacy' };
 
-        // Read-back confirms → accept instead of failing on the timeout.
-        await expect(__test__.advanceToPrivacyStep(makePage({ ok: true, via: 'attr', sel: '[name="PUBLIC"]', checked: true }), { budgetMs: 40, privacyRadio }))
-            .resolves.toMatchObject({ privacyRescued: true });
-
-        // Radio not found → no false positive, the timeout stands.
-        await expect(__test__.advanceToPrivacyStep(makePage({ ok: false, message: 'privacy radio was not found' }), { budgetMs: 40, privacyRadio }))
+        await expect(__test__.advanceToPrivacyStep(page, { budgetMs: 40, privacyRadio }))
             .rejects.toMatchObject({ code: 'platform_error', message: expect.stringContaining('did not appear') });
+        expect(radioCalls).toBe(0);
+    });
+
+    it('confirms the YouTube still-checking warning before waiting for the receipt', async () => {
+        let calls = 0;
+        const page = {
+            async evaluate(script) {
+                calls += 1;
+                expect(script).toContain('still checking your content');
+                expect(script).toContain('仍然发布');
+                return { confirmed: true };
+            },
+            async wait() {},
+        };
+
+        await expect(__test__.confirmPublishAnyway(page)).resolves.toBe(true);
+        expect(calls).toBe(1);
     });
 
     it('maps auth and platform failures from publish polling to stable codes', async () => {
@@ -308,6 +321,9 @@ describe('youtube publish adapter', () => {
         expect(__test__.classifyYouTubePublishState({ text: 'Video published Unlisted', expectedVideoId: currentId, privacy: 'unlisted' })).toMatchObject({ ok: true, url: 'https://youtu.be/abcdefghijk' });
         expect(__test__.classifyYouTubePublishState({ text: '已保存为私享视频 公开范围 不公开列出 公开 版权', expectedVideoId: currentId, privacy: 'unlisted' })).toMatchObject({ error: 'platform', message: expect.stringContaining('unexpected visibility') });
         expect(__test__.classifyYouTubePublishState({ text: '已保存为不公开列出视频 公开范围 私享 公开 版权', expectedVideoId: currentId, privacy: 'unlisted' })).toMatchObject({ ok: true, url: 'https://youtu.be/abcdefghijk' });
+        expect(__test__.classifyYouTubePublishState({ text: '已保存为私享视频 视频发布时间 发布于 2026年8月12日', anchors: [`https://youtube.com/shorts/${currentId}?feature=share`], expectedVideoId: currentId, privacy: 'public', selectedPrivacy: 'public' })).toMatchObject({ ok: true, url: 'https://youtu.be/abcdefghijk' });
+        expect(__test__.classifyYouTubePublishState({ text: '已保存为私享视频 视频发布时间 发布于 2026年8月12日', anchors: [`https://youtube.com/shorts/${currentId}?feature=share`], expectedVideoId: currentId, privacy: 'public', selectedPrivacy: 'private' })).toMatchObject({ error: 'platform' });
+        expect(__test__.classifyYouTubePublishState({ text: '已保存为私享视频 视频发布时间 发布于 2026年8月12日', anchors: [historicalUrl], expectedVideoId: currentId, privacy: 'public', selectedPrivacy: 'public' })).toMatchObject({ error: 'platform' });
         expect(__test__.classifyYouTubePublishState({ pageText: 'Changes saved', anchors: [historicalUrl, 'https://youtu.be/abcdefghijk'], dialogPresent: false, expectedVideoId: currentId, privacy: 'unlisted' })).toMatchObject({ ok: true, url: 'https://youtu.be/abcdefghijk' });
         expect(__test__.classifyYouTubePublishState({ pageText: 'Channel content', anchors: ['https://studio.youtube.com/video/abcdefghijk/edit'], dialogPresent: false, expectedVideoId: currentId, privacy: 'unlisted' })).toMatchObject({ ok: true, url: 'https://youtu.be/abcdefghijk' });
     });
@@ -336,6 +352,8 @@ describe('youtube publish adapter', () => {
             .resolves.toMatchObject({ ok: true, url: 'https://youtu.be/abcdefghijk' });
         expect(evaluated).toContain("document.querySelector('ytcp-uploads-dialog')");
         expect(evaluated).toContain('const root = dlg || document');
+        expect(evaluated).toContain('publicationReceipt');
+        expect(evaluated).toContain('selectedPrivacy');
     });
 
     it('captures the current upload ID from the scoped share URL before publish', async () => {
