@@ -382,13 +382,6 @@ async function clickAndVerifyYouTubeRadio(page, { nameSelectors = [], labels = [
 
     if (result.via === 'attr') {
         try {
-            // A background Studio tab can report every Polymer control at
-            // rect 0x0. Bring it forward first so BasePage.click can dispatch
-            // a real CDP mouse event instead of falling back to synthetic
-            // el.click(), which updates aria state but may not commit YouTube's
-            // internal visibility model.
-            await page.cdp?.('Page.bringToFront', {});
-            await page.wait({ time: 0.3 });
             await page.click(result.targetSelector);
         } catch (error) {
             throwPublishFailure(PUBLISH_ERROR_CODES.platformError, `YouTube ${settingName} radio click failed: ${error?.message || error}`);
@@ -716,6 +709,7 @@ export const publishCommand = cli({
     domain: DOMAIN,
     strategy: Strategy.COOKIE,
     browser: true,
+    defaultWindowMode: 'foreground',
     navigateBefore: STUDIO_URL,
     args: [
         { name: 'video', required: true, positional: true, help: 'Local video file path (mp4/mov/m4v/webm)' },

@@ -27,6 +27,7 @@ describe('youtube publish adapter', () => {
         expect(cmd).toBeDefined();
         expect(cmd?.access).toBe('write');
         expect(cmd?.strategy).toBe('cookie');
+        expect(cmd?.defaultWindowMode).toBe('foreground');
         expect(cmd?.columns).toContain('code');
         expect(cmd?.args.map((a) => a.name)).toEqual(expect.arrayContaining(['video', 'title', 'description', 'tags', 'cover', 'schedule', 'privacy']));
     });
@@ -75,11 +76,9 @@ describe('youtube publish adapter', () => {
             { ok: true, via: 'attr', sel: '[name="PUBLIC"]' },
         ];
         const clicks = [];
-        const cdpCalls = [];
         const page = {
             async evaluate() { return { ok: false }; },
             async evaluateWithArgs() { return results.shift(); },
-            async cdp(method) { cdpCalls.push(method); },
             async click(selector) { clicks.push(selector); },
             async wait() {},
         };
@@ -87,7 +86,6 @@ describe('youtube publish adapter', () => {
             page,
             { nameSelectors: ['[name="PUBLIC"]'], labels: ['Public'], settingName: 'privacy', required: true },
         )).resolves.toMatchObject({ ok: true, via: 'attr' });
-        expect(cdpCalls).toEqual(['Page.bringToFront']);
         expect(clicks).toEqual(['ytcp-uploads-dialog [name="PUBLIC"]']);
     });
 
