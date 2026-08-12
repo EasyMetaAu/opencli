@@ -27,6 +27,7 @@ import {
     setFileInput,
     successResult,
     throwPublishFailure,
+    unknownResult,
     unsupportedResult,
     validateVideoPublishInput,
 } from '../_shared/video-publish.js';
@@ -332,12 +333,12 @@ async function waitForVideoPublishResult(page, { isDraft, maxWaitMs = PUBLISH_RE
     }
 
     await page.screenshot({ path: '/tmp/xhs_publish_video_result_debug.png' });
-    throwPublishFailure(
-        PUBLISH_ERROR_CODES.platformError,
-        `${isDraft ? '暂存' : '发布'}结果无法确认：等待终态超时。`
+    return {
+        unknown: true,
+        message: `${isDraft ? '暂存' : '发布'}结果无法确认：等待终态超时。`
             + ` Last state: ${lastState.message || 'unknown'}.`
             + ' Debug screenshot: /tmp/xhs_publish_video_result_debug.png',
-    );
+    };
 }
 
 /** First-version unsupported capabilities (parity with tiktok's first cut). */
@@ -463,6 +464,7 @@ export const publishVideoCommand = cli({
 
         // ── Step 8: Verify a terminal publish result ────────────────────────────────
         const publishResult = await waitForVideoPublishResult(page, { isDraft });
+        if (publishResult.unknown) return unknownResult(PLATFORM, publishResult.message);
 
         const detailParts = [
             addedTopics.length ? `话题: ${addedTopics.join(' ')}` : '',

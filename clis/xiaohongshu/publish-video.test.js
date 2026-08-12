@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { ArgumentError, CliError } from '@jackwener/opencli/errors';
 import { getRegistry } from '@jackwener/opencli/registry';
+import { invokePublishAction } from './publish-helpers.js';
 import { __test__ } from './publish-video.js';
 
 // A page mock whose evaluate() branches on the JS source string, mirroring
@@ -88,6 +89,41 @@ function happyPathRouter({ titleActual = '视频标题', bodyActual = '视频正
 }
 
 describe('xiaohongshu publish-video', () => {
+    it('focuses and clicks the real shadow publish button before using method fallback', async () => {
+        const focus = vi.fn();
+        const click = vi.fn();
+        const button = {
+            innerText: '发布',
+            offsetParent: {},
+            disabled: false,
+            getAttribute: vi.fn().mockReturnValue('false'),
+            getBoundingClientRect: () => ({ width: 120, height: 40 }),
+            focus,
+            click,
+        };
+        const method = vi.fn();
+        const host = {
+            offsetParent: {},
+            getBoundingClientRect: () => ({ width: 900, height: 90 }),
+            _sr: { querySelectorAll: () => [button] },
+            _onPublish: method,
+        };
+        const document = { querySelectorAll: (selector) => selector === 'xhs-publish-btn' ? [host] : [] };
+        const page = {
+            evaluate: vi.fn((code) => Function('document', 'requestAnimationFrame', `return (${code})`)(
+                document,
+                (callback) => callback(),
+            )),
+        };
+
+        const result = await invokePublishAction(page, { isDraft: false, labels: ['发布', '发布笔记'] });
+
+        expect(result).toMatchObject({ ok: true, via: 'shadow-click', text: '发布' });
+        expect(focus).toHaveBeenCalledOnce();
+        expect(click).toHaveBeenCalledOnce();
+        expect(method).not.toHaveBeenCalled();
+    });
+
     it('registers with the video positional first and the shared publish columns', () => {
         const cmd = getRegistry().get('xiaohongshu/publish-video');
         expect(cmd?.args.map((arg) => arg.name)).toEqual([
@@ -230,6 +266,25 @@ describe('xiaohongshu publish-video', () => {
         );
         expect(result[0]).toMatchObject({ ok: true, platform: 'xiaohongshu', status: 'success', draft: false });
         expect(result[0].message).toContain('我的视频');
+    });
+
+    it('returns a structured unknown result when the clicked publish has no terminal receipt', async () => {
+        const video = makeVideo();
+        const page = createConditionalPageMock(happyPathRouter({ successText: '' }));
+
+        const result = await getRegistry().get('xiaohongshu/publish-video').func(page, {
+            title: '结果待确认',
+            description: '正文',
+            video,
+        });
+
+        expect(result[0]).toMatchObject({
+            ok: false,
+            status: 'unknown',
+            code: 'publish_outcome_unknown',
+        });
+        expect(result[0].message).toContain('等待终态超时');
+        expect(page.screenshot).toHaveBeenCalledWith({ path: '/tmp/xhs_publish_video_result_debug.png' });
     });
 
     it('clears a restored draft body when description is empty', async () => {

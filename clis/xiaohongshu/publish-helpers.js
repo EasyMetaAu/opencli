@@ -421,24 +421,49 @@ export async function waitForEditForm(page, maxWaitMs = 10_000) {
 /**
  * Trigger publish / save-draft on the creator-center editor.
  *
- * Path 1: invoke the `<xhs-publish-btn>` web-component instance methods
- * (closed shadow root — host `.click()` never reaches the handler, #1606).
- * Path 2: legacy text-match click on visible <button>/[role=button].
+ * Path 1: click the real button inside `<xhs-publish-btn>`'s retained `_sr`
+ * shadow-root reference. Focusing the button first also commits/closes editor
+ * popovers (for example the inline # topic suggestions) before submission.
+ * Path 2: invoke the web-component instance methods for older page variants.
+ * Path 3: legacy text-match click on visible <button>/[role=button].
  *
  * Returns the raw invoke result { ok, via, ... } — callers layer their own
  * draft fallbacks / error reporting on top.
  */
 export async function invokePublishAction(page, { isDraft, labels }) {
     return page.evaluate(`
-      (cfg => {
+      (async cfg => {
         const { isDraftMode, publishNames, draftNames, labels } = cfg;
         const isVisible = (el) => {
           if (!el || el.offsetParent === null) return false;
           const rect = el.getBoundingClientRect();
           return rect.width > 0 && rect.height > 0;
         };
-        // Path 1: web component method invoke on <xhs-publish-btn>.
+        // Current XHS keeps its closed shadow root on the _sr field. Click the actual
+        // inner button so focus/blur and the component's disabled guard match a
+        // real user action; calling _onPublish() directly skips both.
         const hosts = Array.from(document.querySelectorAll('xhs-publish-btn')).filter(isVisible);
+        for (const host of hosts) {
+          const root = host._sr;
+          if (!root || typeof root.querySelectorAll !== 'function') continue;
+          for (const btn of root.querySelectorAll('button')) {
+            const text = (btn.innerText || btn.textContent || '').trim();
+            if (
+              labels.some(l => text === l || text.includes(l)) &&
+              isVisible(btn) &&
+              !btn.disabled &&
+              btn.getAttribute('aria-disabled') !== 'true'
+            ) {
+              btn.focus();
+              await new Promise(resolve => requestAnimationFrame(() => resolve()));
+              btn.click();
+              return { ok: true, via: 'shadow-click', text };
+            }
+          }
+        }
+
+        // Older variants may not retain the closed shadow root. Fall back to
+        // their public-ish instance methods used by the previous adapter.
         const wanted = isDraftMode ? draftNames : publishNames;
         // Try every host + every candidate; do NOT bail on the first throw
         // (multiple hosts can exist, and a later name may succeed).
@@ -454,7 +479,7 @@ export async function invokePublishAction(page, { isDraft, labels }) {
             }
           }
         }
-        // Path 2: legacy <button>/[role=button] text-match click fallback.
+        // Path 3: legacy <button>/[role=button] text-match click fallback.
         const buttons = document.querySelectorAll('button, [role="button"]');
         for (const btn of buttons) {
           const text = (btn.innerText || btn.textContent || '').trim();
