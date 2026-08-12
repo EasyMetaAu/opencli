@@ -341,15 +341,12 @@ export async function addTopics(page, bodySelectors, topics) {
             throw new CommandExecutionError(`Could not attach topic "${topic}": failed to accept suggestion (${err && err.message || err})`);
         }
         await page.wait({ time: 0.8 });
-        // Verify the topic chip actually rendered. The chip itself lives in a
-        // closed shadow root so we cannot count `<a>` elements, but XHS exposes
-        // a stable "#<topic>[话题]" marker in the body editor's innerText once
-        // the suggestion is accepted. Require the scoped marker count to
-        // increase so an existing marker elsewhere cannot satisfy the write
-        // postcondition.
+        // Verify the topic chip actually rendered. A missing topic is optional
+        // metadata, so report it but continue publishing the note.
         const afterMarkerCount = Number(unwrapBrowserResult(await page.evaluate(topicMarkerCountScript(topic, bodySelectors)))) || 0;
         if (afterMarkerCount <= beforeMarkerCount) {
-            throw new CommandExecutionError(`Could not attach topic "${topic}": no real topic entity appeared after selection`);
+            process.stderr.write(`[xiaohongshu publish][warn] Could not attach topic "${topic}": no real topic entity appeared after selection; continuing without a linked topic\n`);
+            continue;
         }
         added.push(topic);
         await page.wait({ time: 0.4 });

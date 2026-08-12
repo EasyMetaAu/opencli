@@ -373,6 +373,33 @@ describe('xiaohongshu publish-video', () => {
         expect(result[0].message).toContain('话题: AI 效率');
     });
 
+    it('logs an unavailable topic and continues publishing', async () => {
+        const cmd = getRegistry().get('xiaohongshu/publish-video');
+        const video = makeVideo();
+        const router = happyPathRouter();
+        const page = createConditionalPageMock((code) => {
+            if (code.includes('__opencli_xhs_topic_marker_count')) return 0;
+            return router(code);
+        });
+        const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+        try {
+            const result = await cmd.func(page, {
+                title: '视频标题',
+                description: '视频正文',
+                tags: 'DictoGo',
+                video,
+            });
+
+            expect(result[0]).toMatchObject({ ok: true, status: 'success' });
+            expect(result[0].message).not.toContain('话题: DictoGo');
+            expect(stderr).toHaveBeenCalledWith(expect.stringContaining('Could not attach topic "DictoGo"'));
+        }
+        finally {
+            stderr.mockRestore();
+        }
+    });
+
     it('routes to the DRAFT method names when --draft is set', async () => {
         happyPathRouter.markerCalls = 0;
         const cmd = getRegistry().get('xiaohongshu/publish-video');
