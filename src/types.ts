@@ -132,6 +132,12 @@ export interface IPage {
    */
   insertText?(text: string): Promise<void>;
   closeWindow?(): Promise<void>;
+  /** Keep this adapter tab alive when closing it could interrupt an in-flight write. */
+  protectWindowFromClose?(): Promise<void>;
+  /** Mark the current adapter tab safe for the normal runtime cleanup. */
+  allowWindowClose?(): void;
+  /** Runtime read-back for conditional adapter-tab cleanup. */
+  isWindowCloseProtected?(): boolean;
   /** Returns the current page URL, or null if unavailable. */
   getCurrentUrl?(): Promise<string | null>;
   /** Returns the active page identity (targetId), or undefined if not yet resolved. */

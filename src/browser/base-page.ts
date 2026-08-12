@@ -138,10 +138,23 @@ function parseKeyChord(rawKey: string): { key: string; modifiers: string[] } {
 
 export abstract class BasePage implements IPage {
   protected _lastUrl: string | null = null;
+  private _windowCloseProtected = false;
   /** Cached previous snapshot hashes for incremental diff marking */
   private _prevSnapshotHashes: string | null = null;
   private _cdpTargetMarkerSeq = 0;
   private _axRefs = new Map<string, BrowserRef>();
+
+  async protectWindowFromClose(): Promise<void> {
+    this._windowCloseProtected = true;
+  }
+
+  allowWindowClose(): void {
+    this._windowCloseProtected = false;
+  }
+
+  isWindowCloseProtected(): boolean {
+    return this._windowCloseProtected;
+  }
 
   // ── Transport-specific methods (must be implemented by subclasses) ──
 

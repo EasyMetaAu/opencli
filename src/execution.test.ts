@@ -440,6 +440,105 @@ describe('executeCommand — non-browser timeout', () => {
     vi.restoreAllMocks();
   });
 
+  it('retains a browser tab when the adapter marks an in-flight write unsafe to close', async () => {
+    const closeWindow = vi.fn().mockResolvedValue(undefined);
+    let protectedFromClose = false;
+    const mockPage = {
+      closeWindow,
+      protectWindowFromClose: vi.fn(async () => { protectedFromClose = true; }),
+      isWindowCloseProtected: vi.fn(() => protectedFromClose),
+    } as any;
+
+    vi.spyOn(capRouting, 'shouldUseBrowserSession').mockReturnValue(true);
+    vi.spyOn(runtime, 'browserSession').mockImplementation(async (_Factory, fn) => fn(mockPage));
+
+    try {
+      const cmd = cli({
+        site: 'test-execution',
+        name: 'browser-protected-write-failure', access: 'write',
+        description: 'test protected upload tab retention',
+        browser: true,
+        strategy: Strategy.PUBLIC,
+        func: async (page) => {
+          await page.protectWindowFromClose?.();
+          throw new Error('upload outcome unknown');
+        },
+      });
+
+      await expect(executeCommand(cmd, {})).rejects.toThrow('upload outcome unknown');
+      expect(mockPage.protectWindowFromClose).toHaveBeenCalledTimes(1);
+      expect(closeWindow).not.toHaveBeenCalled();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('retains a protected tab when an adapter returns an unknown write outcome', async () => {
+    const closeWindow = vi.fn().mockResolvedValue(undefined);
+    let protectedFromClose = false;
+    const mockPage = {
+      closeWindow,
+      protectWindowFromClose: vi.fn(async () => { protectedFromClose = true; }),
+      isWindowCloseProtected: vi.fn(() => protectedFromClose),
+    } as any;
+
+    vi.spyOn(capRouting, 'shouldUseBrowserSession').mockReturnValue(true);
+    vi.spyOn(runtime, 'browserSession').mockImplementation(async (_Factory, fn) => fn(mockPage));
+
+    try {
+      const cmd = cli({
+        site: 'test-execution',
+        name: 'browser-protected-write-unknown', access: 'write',
+        description: 'test protected unknown upload outcome',
+        browser: true,
+        strategy: Strategy.PUBLIC,
+        func: async (page) => {
+          await page.protectWindowFromClose?.();
+          return [{ ok: false, status: 'unknown' }];
+        },
+      });
+
+      await expect(executeCommand(cmd, {})).resolves.toEqual([{ ok: false, status: 'unknown' }]);
+      expect(closeWindow).not.toHaveBeenCalled();
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('closes normally after a protected adapter marks its write safely complete', async () => {
+    const closeWindow = vi.fn().mockResolvedValue(undefined);
+    let protectedFromClose = false;
+    const mockPage = {
+      closeWindow,
+      protectWindowFromClose: vi.fn(async () => { protectedFromClose = true; }),
+      allowWindowClose: vi.fn(() => { protectedFromClose = false; }),
+      isWindowCloseProtected: vi.fn(() => protectedFromClose),
+    } as any;
+
+    vi.spyOn(capRouting, 'shouldUseBrowserSession').mockReturnValue(true);
+    vi.spyOn(runtime, 'browserSession').mockImplementation(async (_Factory, fn) => fn(mockPage));
+
+    try {
+      const cmd = cli({
+        site: 'test-execution',
+        name: 'browser-protected-write-success', access: 'write',
+        description: 'test protected successful upload cleanup',
+        browser: true,
+        strategy: Strategy.PUBLIC,
+        func: async (page) => {
+          await page.protectWindowFromClose?.();
+          page.allowWindowClose?.();
+          return [{ ok: true }];
+        },
+      });
+
+      await expect(executeCommand(cmd, {})).resolves.toEqual([{ ok: true }]);
+      expect(closeWindow).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it('skips closeWindow when --keep-tab=true (success path)', async () => {
     const closeWindow = vi.fn().mockResolvedValue(undefined);
     const mockPage = { closeWindow } as any;

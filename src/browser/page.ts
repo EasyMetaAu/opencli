@@ -203,6 +203,20 @@ export class Page extends BasePage {
     }
   }
 
+  /**
+   * Protect an in-flight write from both immediate cleanup and the extension's
+   * normal 30-second ephemeral idle release. The session name stays unique, so
+   * a later command cannot navigate this unresolved tab away.
+   */
+  override async protectWindowFromClose(): Promise<void> {
+    await super.protectWindowFromClose();
+    await sendCommand('exec', {
+      code: 'true',
+      ...this._cmdOpts(),
+      siteSession: 'persistent',
+    });
+  }
+
   async tabs(): Promise<unknown[]> {
     const result = await sendCommand('tabs', { op: 'list', ...this._sessionOpts() });
     return Array.isArray(result) ? result : [];

@@ -355,7 +355,9 @@ export async function executeCommand(
           // Adapter commands are one-shot — release the current tab lease immediately
           // instead of waiting for the 30s idle timeout. The automation container
           // window stays open for reuse.
-          if (!keepTab) await page.closeWindow?.().catch(() => {});
+          if (!keepTab && page.isWindowCloseProtected?.() !== true) {
+            await page.closeWindow?.().catch(() => {});
+          }
           return result;
         } catch (err) {
           if (observation) {
@@ -375,10 +377,11 @@ export async function executeCommand(
               exportTraceArtifact(observation, 'failure', err, opts.onTraceExport);
             }
           }
-          // Release the tab lease on failure too — without this, the lease lingers
-          // until the extension's idle timer fires (unreliable on Windows where
-          // MV3 service workers may be suspended before setTimeout triggers).
-          if (!keepTab) await page.closeWindow?.().catch(() => {});
+          // Release on ordinary failures too. A write adapter can explicitly
+          // retain an unsafe in-flight tab (for example, an incomplete upload).
+          if (!keepTab && page.isWindowCloseProtected?.() !== true) {
+            await page.closeWindow?.().catch(() => {});
+          }
           throw err;
         }
       }, { session, cdpEndpoint, ...profileRouting, windowMode, surface: 'adapter', siteSession });

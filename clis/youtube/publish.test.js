@@ -112,9 +112,9 @@ describe('youtube publish adapter', () => {
 
     it('waits for a real privacy-radio box before selecting, then waits for Done to enable', async () => {
         const steps = [
-            { present: true, step: 'REVIEW', privacyPresent: true, privacyReady: false, doneFound: true, doneDisabled: true },
-            { present: true, step: 'REVIEW', privacyPresent: true, privacyReady: true, doneFound: true, doneDisabled: true },
-            { present: true, step: 'REVIEW', privacyPresent: true, privacyReady: true, doneFound: true, doneDisabled: false },
+            { present: true, step: 'REVIEW', privacyPresent: true, privacyReady: false, doneFound: true, doneDisabled: true, uploadComplete: false, processingComplete: false, checksComplete: false },
+            { present: true, step: 'REVIEW', privacyPresent: true, privacyReady: true, doneFound: true, doneDisabled: true, uploadComplete: true, processingComplete: true, checksComplete: true },
+            { present: true, step: 'REVIEW', privacyPresent: true, privacyReady: true, doneFound: true, doneDisabled: false, uploadComplete: true, processingComplete: true, checksComplete: true, selectedPrivacy: 'unlisted' },
         ];
         const radioResults = [
             { ok: true, via: 'attr', sel: '[name="UNLISTED"]', targetSelector: 'ytcp-uploads-dialog [name="UNLISTED"]' },
@@ -130,7 +130,7 @@ describe('youtube publish adapter', () => {
             async click() {},
             async wait() {},
         };
-        const privacyRadio = { nameSelectors: ['[name="UNLISTED"]'], labels: ['Unlisted'], settingName: 'privacy' };
+        const privacyRadio = { nameSelectors: ['[name="UNLISTED"]'], labels: ['Unlisted'], settingName: 'privacy', expectedPrivacy: 'unlisted' };
 
         await expect(__test__.advanceToPrivacyStep(page, { budgetMs: 1_000, privacyRadio }))
             .resolves.toMatchObject({ privacySelected: true, doneDisabled: false });
@@ -289,20 +289,132 @@ describe('youtube publish adapter', () => {
         expect(radioCalls).toBe(0);
     });
 
-    it('confirms the YouTube still-checking warning before waiting for the receipt', async () => {
+    it('returns from the YouTube still-checking warning without choosing Publish anyway', async () => {
         let calls = 0;
         const page = {
             async evaluate(script) {
                 calls += 1;
                 expect(script).toContain('still checking your content');
-                expect(script).toContain('仍然发布');
-                return { confirmed: true };
+                expect(script).toContain('返回');
+                expect(script).not.toContain('仍然发布');
+                return { warning: true, returned: true };
             },
             async wait() {},
         };
 
-        await expect(__test__.confirmPublishAnyway(page)).resolves.toBe(true);
+        await expect(__test__.returnFromStillCheckingWarning(page)).resolves.toEqual({ warning: true, returned: true });
         expect(calls).toBe(1);
+    });
+
+    it('does not publish while upload is only 67% complete', async () => {
+        let doneClicks = 0;
+        const page = {
+            async evaluate(script) {
+                if (/const dialogs =/.test(script)) return { warning: false, returned: false };
+                if (/workflow-step/.test(script)) return {
+                    present: true,
+                    step: 'REVIEW',
+                    privacyReady: true,
+                    selectedPrivacy: 'public',
+                    uploadComplete: false,
+                    processingComplete: false,
+                    checksComplete: false,
+                    doneFound: true,
+                    doneDisabled: false,
+                    progressPct: 67,
+                };
+                if (/#done-button/.test(script)) doneClicks += 1;
+                return { ok: true };
+            },
+            async wait() {},
+        };
+
+        await expect(__test__.clickPublish(page, 'public', { budgetMs: 20, warningChecks: 0 }))
+            .rejects.toMatchObject({ code: 'platform_error', message: expect.stringContaining('not clickable') });
+        expect(doneClicks).toBe(0);
+    });
+
+    it('does not publish while checks are still running', async () => {
+        let doneClicks = 0;
+        const page = {
+            async evaluate(script) {
+                if (/const dialogs =/.test(script)) return { warning: false, returned: false };
+                if (/workflow-step/.test(script)) return {
+                    present: true,
+                    step: 'REVIEW',
+                    privacyReady: true,
+                    selectedPrivacy: 'public',
+                    uploadComplete: true,
+                    processingComplete: true,
+                    checksComplete: false,
+                    doneFound: true,
+                    doneDisabled: false,
+                };
+                if (/#done-button/.test(script)) doneClicks += 1;
+                return { ok: true };
+            },
+            async wait() {},
+        };
+
+        await expect(__test__.clickPublish(page, 'public', { budgetMs: 20, warningChecks: 0 }))
+            .rejects.toMatchObject({ code: 'platform_error' });
+        expect(doneClicks).toBe(0);
+    });
+
+    it('clicks publish once only after upload, processing, checks, and privacy are ready', async () => {
+        let doneClicks = 0;
+        const page = {
+            async evaluate(script) {
+                if (/const dialogs =/.test(script)) return { warning: false, returned: false };
+                if (/workflow-step/.test(script)) return {
+                    present: true,
+                    step: 'REVIEW',
+                    privacyReady: true,
+                    selectedPrivacy: 'public',
+                    uploadComplete: true,
+                    processingComplete: true,
+                    checksComplete: true,
+                    doneFound: true,
+                    doneDisabled: false,
+                };
+                if (/#done-button/.test(script)) doneClicks += 1;
+                return { ok: true };
+            },
+            async wait() {},
+        };
+
+        await expect(__test__.clickPublish(page, 'public', { budgetMs: 100, warningChecks: 0 })).resolves.toBeUndefined();
+        expect(doneClicks).toBe(1);
+    });
+
+    it('clicks Back on an unexpected warning, waits, then retries the final click', async () => {
+        const warnings = [
+            { warning: false, returned: false }, // pre-click
+            { warning: true, returned: true },   // warning after first click
+            { warning: false, returned: false }, // next loop
+            { warning: false, returned: false }, // after second click
+        ];
+        let doneClicks = 0;
+        const page = {
+            async evaluate(script) {
+                if (/const dialogs =/.test(script)) return warnings.shift() || { warning: false, returned: false };
+                if (/workflow-step/.test(script)) return {
+                    present: true,
+                    selectedPrivacy: 'public',
+                    uploadComplete: true,
+                    processingComplete: true,
+                    checksComplete: true,
+                    doneFound: true,
+                    doneDisabled: false,
+                };
+                if (/#done-button/.test(script)) doneClicks += 1;
+                return { ok: true };
+            },
+            async wait() {},
+        };
+
+        await expect(__test__.clickPublish(page, 'public', { budgetMs: 100, warningChecks: 1 })).resolves.toBeUndefined();
+        expect(doneClicks).toBe(2);
     });
 
     it('maps auth and platform failures from publish polling to stable codes', async () => {

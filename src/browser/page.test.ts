@@ -72,6 +72,22 @@ describe('Page.getCurrentUrl', () => {
       page: 'page-1',
     }));
   });
+
+  it('promotes a protected in-flight adapter tab to persistent lifecycle', async () => {
+    sendCommandMock.mockResolvedValueOnce(true);
+    const page = new Page('site:youtube:attempt-1', undefined, undefined, undefined, 'adapter', 'ephemeral');
+
+    await page.protectWindowFromClose();
+
+    expect(page.isWindowCloseProtected()).toBe(true);
+    expect(sendCommandMock).toHaveBeenCalledWith('exec', expect.objectContaining({
+      session: 'site:youtube:attempt-1',
+      surface: 'adapter',
+      siteSession: 'persistent',
+    }));
+    page.allowWindowClose();
+    expect(page.isWindowCloseProtected()).toBe(false);
+  });
 });
 
 describe('Page.evaluate', () => {

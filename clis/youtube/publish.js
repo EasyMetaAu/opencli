@@ -321,6 +321,40 @@ async function readWorkflowStep(page) {
             const dialogText = (dlg.textContent || '').replace(/\s+/g, ' ').trim();
             const pct = dialogText.match(/(\d{1,3})\s*%/);
             const progressEl = dlg.querySelector('[role="progressbar"], ytcp-video-upload-progress, paper-progress');
+            const radioSelected = (el) => [el, el?.closest?.('[role="radio"]'), el?.querySelector?.('[role="radio"]'), el?.querySelector?.('input[type="radio"]')]
+                .filter(Boolean)
+                .some((node) => node.checked === true
+                    || node.getAttribute?.('aria-checked') === 'true'
+                    || node.getAttribute?.('checked') === ''
+                    || node.getAttribute?.('checked') === 'true'
+                    || node.classList?.contains('iron-selected')
+                    || node.classList?.contains('checked'));
+            const selected = ['PUBLIC', 'UNLISTED', 'PRIVATE']
+                .map((name) => dlg.querySelector('[name="' + name + '"]'))
+                .find(radioSelected);
+            const selectedPrivacy = (selected?.getAttribute('name') || '').toLowerCase();
+            const checksText = (
+                dlg.querySelector('ytcp-video-checks, ytcp-video-checks-status, [id*="checks"]')?.textContent
+                || dialogText
+            ).replace(/\s+/g, ' ').trim();
+            // Avoid broad "checks ... complete" matching: the warning copy says
+            // "before your checks are complete" / "检查完成前" while work is active.
+            const checksComplete = /checks complete(?:[.!。！]|$)|checks? (?:have )?finished|no issues found|copyright check complete|检查完毕|检查已完成|检查完成[。！]|未发现(?:任何)?问题/i.test(checksText);
+            const progressValue = progressEl?.getAttribute('aria-valuenow') || progressEl?.getAttribute('value') || '';
+            const progressPercent = pct
+                ? Number(pct[1])
+                : progressValue !== '' && Number.isFinite(Number(progressValue))
+                    ? Number(progressValue)
+                    : null;
+            const uploadComplete = checksComplete
+                || progressPercent >= 100
+                || (progressPercent === null && /upload complete|upload finished|上传完毕|上传完成|已完成上传/i.test(dialogText));
+            const processingComplete = checksComplete
+                || /processing complete|processing finished|处理完毕|处理完成/i.test(dialogText);
+            const stillCheckingWarning = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], ytcp-dialog')).some((dialog) => {
+                const text = (dialog.innerText || dialog.textContent || '').replace(/\s+/g, ' ').trim();
+                return /still checking your content|checks? (?:is|are) still running|我们仍在检查你的内容|检查尚未完成/i.test(text);
+            });
             return {
                 present: true,
                 step: dlg.getAttribute('workflow-step') || '',
@@ -330,8 +364,13 @@ async function readWorkflowStep(page) {
                 doneDisabled: done.disabled,
                 privacyReady: box(privacyRadio),
                 privacyPresent,
-                progressPct: pct ? Number(pct[1]) : null,
-                progressValue: progressEl?.getAttribute('aria-valuenow') || progressEl?.getAttribute('value') || '',
+                selectedPrivacy,
+                uploadComplete,
+                processingComplete,
+                checksComplete,
+                stillCheckingWarning,
+                progressPct: progressPercent,
+                progressValue,
                 progressText: dialogText.slice(0, 200),
             };
         })()
@@ -574,7 +613,14 @@ async function advanceToPrivacyStep(page, {
         // Keep the processing budget until Save/Publish is enabled. Returning
         // immediately after the radio click would hand a still-disabled button
         // to clickPublish's much shorter tail budget.
-        if (privacySelected && probe.doneFound && !probe.doneDisabled) {
+        if (privacySelected
+            && probe.uploadComplete
+            && probe.processingComplete
+            && probe.checksComplete
+            && !probe.stillCheckingWarning
+            && probe.selectedPrivacy === privacyRadio.expectedPrivacy
+            && probe.doneFound
+            && !probe.doneDisabled) {
             return { ...probe, privacySelected: true };
         }
         // Reached the final step: the privacy radios are on screen.
@@ -582,7 +628,7 @@ async function advanceToPrivacyStep(page, {
 
         // Log sparsely (every ~10 ticks) so the tail shows where it's stuck.
         if (ticks % 10 === 0) {
-            debugPublish(`advanceToPrivacyStep: step=${probe.step} nextFound=${probe.nextFound} nextDisabled=${probe.nextDisabled} privacyPresent=${probe.privacyPresent} privacyReady=${probe.privacyReady} progress=${probe.progressPct ?? probe.progressValue ?? ''} t=${Math.round((Date.now() - startedAt) / 1000)}s`);
+            debugPublish(`advanceToPrivacyStep: step=${probe.step} nextFound=${probe.nextFound} nextDisabled=${probe.nextDisabled} privacyPresent=${probe.privacyPresent} privacyReady=${probe.privacyReady} uploadComplete=${probe.uploadComplete} processingComplete=${probe.processingComplete} checksComplete=${probe.checksComplete} progress=${probe.progressPct ?? probe.progressValue ?? ''} t=${Math.round((Date.now() - startedAt) / 1000)}s`);
         }
         ticks += 1;
 
@@ -615,6 +661,9 @@ async function advanceToPrivacyStep(page, {
         doneFound: Boolean(lastProbe?.doneFound),
         privacyPresent: Boolean(lastProbe?.privacyPresent),
         privacyReady: Boolean(lastProbe?.privacyReady),
+        uploadComplete: Boolean(lastProbe?.uploadComplete),
+        processingComplete: Boolean(lastProbe?.processingComplete),
+        checksComplete: Boolean(lastProbe?.checksComplete),
         progress: lastProbe?.progressPct ?? lastProbe?.progressValue ?? '',
         sawReview,
     });
@@ -643,20 +692,67 @@ async function goThroughChecks(page, privacy, { budgetMs = DEFAULT_NEXT_BUDGET_M
             ? ['Unlisted', '不公开列出']
             : ['Public', '公开'];
 
-    const privacyRadio = { nameSelectors, labels, settingName: 'privacy' };
+    const privacyRadio = { nameSelectors, labels, settingName: 'privacy', expectedPrivacy: privacy };
     const reached = await advanceToPrivacyStep(page, { budgetMs, reachReviewMs, privacyRadio });
     if (reached?.privacySelected) return;
     await clickAndVerifyYouTubeRadio(page, { ...privacyRadio, required: true });
 }
 
-async function clickPublish(page) {
+async function returnFromStillCheckingWarning(page) {
+    return page.evaluate(`
+        (() => {
+            ${visibleElementScript()}
+            const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], ytcp-dialog'));
+            for (const dialog of dialogs) {
+                const text = (dialog.innerText || dialog.textContent || '').replace(/\s+/g, ' ').trim();
+                if (!/still checking your content|checks? (?:is|are) still running|我们仍在检查你的内容|检查尚未完成/i.test(text)) continue;
+                const buttons = Array.from(dialog.querySelectorAll('button, [role="button"], ytcp-button, tp-yt-paper-button'));
+                const back = buttons.find((button) => {
+                    const label = (button.innerText || button.textContent || button.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+                    const disabled = button.disabled || button.getAttribute('aria-disabled') === 'true';
+                    return !disabled && isVisible(button) && /^(?:back|return|返回)$/i.test(label);
+                });
+                if (!back) return { warning: true, returned: false };
+                back.click();
+                return { warning: true, returned: true };
+            }
+            return { warning: false, returned: false };
+        })()
+    `);
+}
+
+async function clickPublish(page, privacy, { budgetMs = 30_000, warningChecks = 20 } = {}) {
     // Click #done-button DIRECTLY (like #next-button): clickByLabels' visibility
     // filter can drop a rect-0 button. #done-button is disabled until the privacy
     // choice registers (and re-disables during any final processing), so poll
     // until it is present-and-enabled, then click regardless of layout.
-    const deadline = Date.now() + 30_000;
+    const deadline = Date.now() + budgetMs;
     let last = null;
     while (Date.now() < deadline) {
+        const warning = await returnFromStillCheckingWarning(page);
+        if (warning?.warning) {
+            if (!warning.returned) {
+                throwPublishFailure(PUBLISH_ERROR_CODES.platformError, 'YouTube is still checking the video and the safe Back button was not available');
+            }
+            await page.wait({ time: 0.8 });
+            continue;
+        }
+        const readiness = await readWorkflowStep(page);
+        if (!readiness?.present) {
+            throwPublishFailure(PUBLISH_ERROR_CODES.platformError, 'YouTube upload dialog closed before publish readiness was confirmed');
+        }
+        const ready = readiness.uploadComplete
+            && readiness.processingComplete
+            && readiness.checksComplete
+            && !readiness.stillCheckingWarning
+            && readiness.selectedPrivacy === privacy
+            && readiness.doneFound
+            && !readiness.doneDisabled;
+        if (!ready) {
+            last = { ok: false, reason: 'not-ready', readiness };
+            await page.wait({ time: 0.8 });
+            continue;
+        }
         const clicked = await page.evaluate(`
             (() => {
                 const d = document.querySelector('ytcp-uploads-dialog #done-button');
@@ -667,40 +763,26 @@ async function clickPublish(page) {
             })()
         `);
         last = clicked;
-        if (clicked?.ok) { debugPublish('clickPublish: clicked #done-button'); return; }
+        if (clicked?.ok) {
+            debugPublish('clickPublish: clicked #done-button');
+            let returned = false;
+            for (let i = 0; i < warningChecks; i += 1) {
+                await page.wait({ time: 0.5 });
+                const afterClick = await returnFromStillCheckingWarning(page);
+                if (!afterClick?.warning) continue;
+                if (!afterClick.returned) {
+                    throwPublishFailure(PUBLISH_ERROR_CODES.platformError, 'YouTube is still checking the video and the safe Back button was not available');
+                }
+                returned = true;
+                break;
+            }
+            if (returned) continue;
+            return;
+        }
         await page.wait({ time: 0.8 });
     }
     debugPublish(`clickPublish: gave up, last=${JSON.stringify(last)}`);
     throwPublishFailure(PUBLISH_ERROR_CODES.platformError, `YouTube publish/save button (#done-button) was not clickable (${last?.reason || 'unknown'})`);
-}
-
-async function confirmPublishAnyway(page) {
-    const deadline = Date.now() + 10_000;
-    while (Date.now() < deadline) {
-        const result = await page.evaluate(`
-            (() => {
-                ${visibleElementScript()}
-                const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], ytcp-dialog'));
-                for (const dialog of dialogs) {
-                    const text = (dialog.innerText || dialog.textContent || '').replace(/\s+/g, ' ').trim();
-                    if (!/still checking your content|checks? (?:is|are) still running|我们仍在检查你的内容|检查尚未完成/i.test(text)) continue;
-                    const buttons = Array.from(dialog.querySelectorAll('button, [role="button"]'));
-                    const confirm = buttons.find((button) => {
-                        const label = (button.innerText || button.textContent || button.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-                        const disabled = button.disabled || button.getAttribute('aria-disabled') === 'true';
-                        return !disabled && isVisible(button) && /publish anyway|post anyway|仍然发布|继续发布/i.test(label);
-                    });
-                    if (!confirm) return { pending: true };
-                    confirm.click();
-                    return { confirmed: true };
-                }
-                return { pending: false };
-            })()
-        `);
-        if (result?.confirmed) return true;
-        await page.wait({ time: 0.4 });
-    }
-    return false;
 }
 
 async function waitForYouTubePublishResult(page, privacy, expectedVideoId) {
@@ -773,6 +855,7 @@ export const publishCommand = cli({
         await page.goto(STUDIO_URL, { waitUntil: 'load', settleMs: 4000 });
         await assertYouTubeLoggedIn(page);
         await openUploadDialog(page);
+        await page.protectWindowFromClose?.();
         await setFileInput(page, [input.videoPath], FILE_SELECTORS, PLATFORM);
         await waitForDetailsDialog(page);
         const currentUpload = await waitForCurrentUploadVideo(page);
@@ -784,11 +867,11 @@ export const publishCommand = cli({
         await goThroughChecks(page, input.privacy, {
             budgetMs: computeNextBudgetMs({ timeoutSec: kwargs.timeout, elapsedMs: Date.now() - startedAt }),
         });
-        await clickPublish(page);
-        await confirmPublishAnyway(page);
+        await clickPublish(page, input.privacy);
         const publishResult = await waitForYouTubePublishResult(page, input.privacy, currentUpload.videoId);
         if (publishResult.unknown) return unknownResult(PLATFORM, publishResult.message);
 
+        page.allowWindowClose?.();
         return successResult(PLATFORM, publishResult.message || 'YouTube publish completed', {
             url: publishResult.url || '',
             draft: false,
@@ -804,7 +887,8 @@ export const __test__ = {
     chooseNotMadeForKids,
     advanceToPrivacyStep,
     goThroughChecks,
-    confirmPublishAnyway,
+    returnFromStillCheckingWarning,
+    clickPublish,
     clickAndVerifyYouTubeRadio,
     classifyYouTubePublishState,
     waitForCurrentUploadVideo,
