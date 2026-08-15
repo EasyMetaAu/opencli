@@ -655,7 +655,7 @@ async function advanceToPrivacyStep(page, {
     const screenshotPath = '/tmp/youtube_visibility_debug.png';
     try { await page.screenshot({ path: screenshotPath }); } catch { /* screenshot is best-effort */ }
     const state = JSON.stringify({
-        step: lastStep || 'unknown',
+        step: lastStep || 'no upload step detected',
         nextFound: Boolean(lastProbe?.nextFound),
         nextDisabled: Boolean(lastProbe?.nextDisabled),
         doneFound: Boolean(lastProbe?.doneFound),
@@ -782,7 +782,7 @@ async function clickPublish(page, privacy, { budgetMs = 30_000, warningChecks = 
         await page.wait({ time: 0.8 });
     }
     debugPublish(`clickPublish: gave up, last=${JSON.stringify(last)}`);
-    throwPublishFailure(PUBLISH_ERROR_CODES.platformError, `YouTube publish/save button (#done-button) was not clickable (${last?.reason || 'unknown'})`);
+    throwPublishFailure(PUBLISH_ERROR_CODES.platformError, `YouTube publish/save button (#done-button) was not clickable (${last?.reason || 'page reported no reason'})`);
 }
 
 async function waitForYouTubePublishResult(page, privacy, expectedVideoId) {
