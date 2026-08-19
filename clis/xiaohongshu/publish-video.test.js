@@ -318,6 +318,27 @@ describe('xiaohongshu publish-video', () => {
         expect(result[0].message).toContain('我的视频');
     });
 
+    it('native-clicks contenteditable fields even when no topics are supplied', async () => {
+        const video = makeVideo();
+        const clicks = [];
+        const page = createConditionalPageMock(
+            happyPathRouter({ titleActual: '无话题视频', bodyActual: '正文内容' }),
+            {
+                click: vi.fn(async (selector) => clicks.push(selector)),
+            },
+        );
+
+        const result = await getRegistry().get('xiaohongshu/publish-video').func(page, {
+            title: '无话题视频',
+            description: '正文内容',
+            video,
+        });
+
+        expect(result[0]).toMatchObject({ ok: true, status: 'success' });
+        expect(page.click).toHaveBeenCalled();
+        expect(clicks.some((selector) => String(selector).includes('contenteditable'))).toBe(true);
+    });
+
     it('returns a structured unknown result when the clicked publish has no terminal receipt', async () => {
         const video = makeVideo();
         const page = createConditionalPageMock(happyPathRouter({ successText: '' }));

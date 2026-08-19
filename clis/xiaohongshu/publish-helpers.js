@@ -88,6 +88,18 @@ export async function fillField(page, selectors, text, fieldName) {
         await page.screenshot({ path: `/tmp/xhs_publish_${fieldName}_debug.png` });
         throw new Error(`Could not find ${fieldName} input. Debug screenshot: /tmp/xhs_publish_${fieldName}_debug.png`);
     }
+    // A DOM focus() from page.evaluate() is not sufficient for the current
+    // Creator Center editor: its ProseMirror/React model only becomes the
+    // active input after a real browser click. Topic insertion used to hide
+    // this gap because addTopics performs native key input afterwards. Keep
+    // the same native activation for the no-topic path as well.
+    if (located.kind === 'contenteditable' && typeof page.click === 'function') {
+        try {
+            await page.click(located.sel);
+            await page.wait?.({ time: 0.1 });
+        }
+        catch { /* evaluate focus + CDP insertText below remains the fallback */ }
+    }
     const applyInPage = () => page.evaluate(`
       ((selector, expectedText) => {
         const __opencli_xhs_fill_phase = "apply";
