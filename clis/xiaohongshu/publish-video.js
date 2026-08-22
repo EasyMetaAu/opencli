@@ -336,7 +336,7 @@ async function waitForVideoPublishResult(page, { isDraft, maxWaitMs = PUBLISH_RE
     return {
         unknown: true,
         message: `${isDraft ? '暂存' : '发布'}结果无法确认：等待终态超时。`
-            + ` Last state: ${lastState.message || 'unknown'}.`
+            + ` Last state: ${lastState.message || 'no terminal status message received'}.`
             + ' Debug screenshot: /tmp/xhs_publish_video_result_debug.png',
     };
 }

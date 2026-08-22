@@ -590,6 +590,22 @@
     ]
   },
   {
+    "command": "tiktok/publish",
+    "file": "clis/tiktok/publish.js",
+    "missing": [
+      "captionSelector",
+      "hasSubmit",
+      "uploading"
+    ]
+  },
+  {
+    "command": "tiktok/publish",
+    "file": "clis/tiktok/publish.js",
+    "missing": [
+      "outcome"
+    ]
+  },
+  {
     "command": "twitter/accept",
     "file": "clis/twitter/accept.js",
     "missing": [
@@ -603,15 +619,6 @@
     "file": "clis/twitter/bookmarks.js",
     "missing": [
       "name"
-    ]
-  },
-  {
-    "command": "twitter/list-remove",
-    "file": "clis/twitter/list-remove.js",
-    "missing": [
-      "method",
-      "ts",
-      "url"
     ]
   },
   {
@@ -762,14 +769,6 @@
     ]
   },
   {
-    "command": "xianyu/search",
-    "file": "clis/xianyu/search.js",
-    "missing": [
-      "extra",
-      "original_price"
-    ]
-  },
-  {
     "command": "xiaohongshu/creator-note-detail",
     "file": "clis/xiaohongshu/creator-note-detail.js",
     "missing": [
@@ -804,6 +803,20 @@
     "file": "clis/xiaohongshu/download.js",
     "missing": [
       "url"
+    ]
+  },
+  {
+    "command": "xiaohongshu/publish-video",
+    "file": "clis/xiaohongshu/publish-video.js",
+    "missing": [
+      "pending"
+    ]
+  },
+  {
+    "command": "xiaohongshu/publish-video",
+    "file": "clis/xiaohongshu/publish-video.js",
+    "missing": [
+      "unknown"
     ]
   },
   {
@@ -874,6 +887,27 @@
       "channelName",
       "stats",
       "videos"
+    ]
+  },
+  {
+    "command": "youtube/publish",
+    "file": "clis/youtube/publish.js",
+    "missing": [
+      "pending"
+    ]
+  },
+  {
+    "command": "youtube/publish",
+    "file": "clis/youtube/publish.js",
+    "missing": [
+      "unknown"
+    ]
+  },
+  {
+    "command": "youtube/publish",
+    "file": "clis/youtube/publish.js",
+    "missing": [
+      "videoId"
     ]
   },
   {
