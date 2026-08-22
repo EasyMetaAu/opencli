@@ -46,13 +46,22 @@ export class CliError extends Error {
   readonly hint?: string;
   /** Unix process exit code — defaults to 1 (generic error) */
   readonly exitCode: ExitCode;
+  /** Strict, machine-readable diagnostics supplied by trusted adapter code. */
+  readonly details?: Record<string, unknown>;
 
-  constructor(code: string, message: string, hint?: string, exitCode: ExitCode = EXIT_CODES.GENERIC_ERROR) {
+  constructor(
+    code: string,
+    message: string,
+    hint?: string,
+    exitCode: ExitCode = EXIT_CODES.GENERIC_ERROR,
+    details?: Record<string, unknown>,
+  ) {
     super(message);
     this.name = new.target.name;
     this.code = code;
     this.hint = hint;
     this.exitCode = exitCode;
+    this.details = details;
   }
 }
 
@@ -207,6 +216,7 @@ export interface ErrorEnvelope {
     exitCode: number;
     stack?: string;
     cause?: string;
+    details?: Record<string, unknown>;
   };
   trace?: {
     traceId: string;
@@ -254,6 +264,7 @@ export function toEnvelope(err: unknown): ErrorEnvelope {
         message: err.message,
         ...(err.hint ? { help: err.hint } : {}),
         exitCode: err.exitCode,
+        ...(err.details ? { details: err.details } : {}),
         ...(cause ? { cause } : {}),
       },
       ...(trace ? { trace } : {}),

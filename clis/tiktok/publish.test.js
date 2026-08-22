@@ -174,15 +174,16 @@ describe('tiktok publish — API path with DOM fallback', () => {
                 if (s.includes('window.__ttUploadAttempt =')) {
                     const match = s.match(/window\.__ttUploadAttempt\s*=\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')/);
                     activeAttemptId = match ? JSON.parse(match[1].replaceAll("'", '"')) : 'mock-attempt';
-                    return { attemptId: activeAttemptId };
+                    return { attemptId: activeAttemptId, hookInstalled: true };
                 }
+                if (s.includes('window.__ttVidHookInstalled = true')) return { installed: true, installedAt: Date.now() };
                 // publish/check fetches run through evaluate → success envelope
                 if (s.includes('project/post/v1')) return { __http: 200, __json: postResponse };
                 if (s.includes('content/check/create')) return { __http: 200, __json: { check_ids: {}, status_code: 0 } };
                 // vid hook read
-                if (s.includes('__ttUploadVid')) return vid ? { video: vid, attemptId: activeAttemptId } : { video: null, attemptId: activeAttemptId };
-                // vid hook install
-                if (s.includes('__ttVidHookInstalled')) return { installed: true };
+                if (s.includes('__ttUploadVid')) return vid
+                    ? { video: vid, attemptId: activeAttemptId, hookInstalled: true, pageAlive: true, targetHost: 'www.tiktok.com' }
+                    : { video: null, attemptId: activeAttemptId, hookInstalled: true, pageAlive: true, targetHost: 'www.tiktok.com' };
                 // login check → logged in
                 if (s.includes('loginLike') || (s.includes('location.href') && s.includes('input[type="file"]'))) return { ok: true, url: 'https://www.tiktok.com/tiktokstudio/upload' };
                 // draft-restore guard → nothing to dismiss
@@ -247,11 +248,17 @@ describe('tiktok publish — API path with DOM fallback', () => {
             if (s.includes('window.__ttUploadAttempt =')) {
                 const match = s.match(/window\.__ttUploadAttempt\s*=\s*("(?:[^"\\]|\\.)*")/);
                 activeAttemptId = match ? JSON.parse(match[1]) : 'mock-attempt';
-                return { attemptId: activeAttemptId };
+                return { attemptId: activeAttemptId, hookInstalled: true };
             }
+            if (s.includes('window.__ttVidHookInstalled = true')) return { installed: true, installedAt: Date.now() };
             if (s.includes('project/post/v1')) throw new Error('connection reset after dispatch');
-            if (s.includes('__ttUploadVid')) return { video: { video_id: 'v12025gd0000dTEST0000000000000000' }, attemptId: activeAttemptId };
-            if (s.includes('__ttVidHookInstalled')) return { installed: true };
+            if (s.includes('__ttUploadVid')) return {
+                video: { video_id: 'v12025gd0000dTEST0000000000000000' },
+                attemptId: activeAttemptId,
+                hookInstalled: true,
+                pageAlive: true,
+                targetHost: 'www.tiktok.com',
+            };
             if (s.includes('loginLike') || (s.includes('location.href') && s.includes('input[type="file"]'))) return { ok: true };
             if (s.includes('draftRestoreGuard')) return { present: false, settled: true };
             calls.domCaptionOrPicker += 1;
@@ -298,6 +305,33 @@ describe('tiktok publish — API path with DOM fallback', () => {
         }
     });
 
+    it('falls back to the DOM path in auto mode when the editor is ready but no API video id was captured', async () => {
+        const page = {
+            async evaluate(script) {
+                if (String(script).includes('__ttUploadProgress')) {
+                    return {
+                        video: null,
+                        attemptId: 'current-attempt',
+                        hookInstalled: true,
+                        pageAlive: true,
+                        targetHost: 'www.tiktok.com',
+                        progress: { loaded: 100, total: 100, updatedAt: Date.now() },
+                    };
+                }
+                return { ok: true };
+            },
+            async wait() {},
+        };
+
+        const route = await __test__.waitForPublishRoute(page, {
+            mode: 'auto',
+            attemptId: 'current-attempt',
+            deadlineAt: Date.now() + 10_000,
+        });
+
+        expect(route).toMatchObject({ kind: 'dom' });
+    });
+
     it('resets upload capture before every file injection', async () => {
         let reset = false;
         let activeAttemptId = '';
@@ -311,10 +345,18 @@ describe('tiktok publish — API path with DOM fallback', () => {
                     reset = true;
                     const match = s.match(/window\.__ttUploadAttempt\s*=\s*("(?:[^"\\]|\\.)*")/);
                     activeAttemptId = match ? JSON.parse(match[1]) : 'new';
-                    return { attemptId: activeAttemptId };
+                    return { attemptId: activeAttemptId, hookInstalled: true };
                 }
+                if (s.includes('window.__ttVidHookInstalled = true')) return { installed: true, installedAt: Date.now() };
                 if (s.includes('project/post/v1')) return { __http: 200, __json: { status_code: 0, single_post_resp_list: [{ item_id: '1', status_code: 0 }] } };
-                if (s.includes('__ttUploadProgress')) return { video: { video_id: 'vid' }, progress: null, attemptId: activeAttemptId };
+                if (s.includes('__ttUploadProgress')) return {
+                    video: { video_id: 'vid' },
+                    progress: null,
+                    attemptId: activeAttemptId,
+                    hookInstalled: true,
+                    pageAlive: true,
+                    targetHost: 'www.tiktok.com',
+                };
                 if (s.includes('loginLike')) return { ok: true };
                 if (s.includes('draftRestoreGuard')) return { present: false, settled: true };
                 return { installed: true };
@@ -325,7 +367,7 @@ describe('tiktok publish — API path with DOM fallback', () => {
             .resolves.toMatchObject([{ ok: true }]);
     });
 
-    it('fails before writing when XHR upload progress stalls for 90s', async () => {
+    it('treats 90s without XHR progress as a soft stall and waits for the upload deadline', async () => {
         let now = 1_000;
         vi.spyOn(Date, 'now').mockImplementation(() => now);
         const page = {
@@ -344,13 +386,291 @@ describe('tiktok publish — API path with DOM fallback', () => {
                 deadlineAt: now + 300_000,
                 pollMs: 30_000,
                 stallMs: 90_000,
-            })).rejects.toMatchObject({ code: 'upload_failed' });
+            })).rejects.toMatchObject({ code: 'upload_deadline_exceeded' });
+            expect(now).toBe(301_000);
         } finally {
             vi.restoreAllMocks();
         }
     });
 
-    it('does not extend the legacy 180s wait when no XHR progress signal is available', async () => {
+    it('recovers from a soft stall when upload progress resumes', async () => {
+        let now = 1_000;
+        vi.spyOn(Date, 'now').mockImplementation(() => now);
+        const attemptId = '00000000-0000-4000-8000-000000000001';
+        const snapshots = [
+            { progress: { loaded: 10, total: 100, updatedAt: 1_000 } },
+            { progress: { loaded: 10, total: 100, updatedAt: 1_000 } },
+            { progress: { loaded: 10, total: 100, updatedAt: 1_000 } },
+            { progress: { loaded: 20, total: 100, updatedAt: 151_000 } },
+            { video: { video_id: 'current-video' }, progress: { loaded: 100, total: 100, updatedAt: 201_000 } },
+        ];
+        let read = 0;
+        const page = {
+            async evaluate(script) {
+                if (String(script).includes('__ttUploadProgress')) {
+                    return {
+                        ...snapshots[Math.min(read++, snapshots.length - 1)],
+                        attemptId,
+                        hookInstalled: true,
+                        pageAlive: true,
+                        targetHost: 'www.tiktok.com',
+                    };
+                }
+                return { ok: false, uploading: true };
+            },
+            async wait({ time }) { now += time * 1000; },
+        };
+        const reporter = __test__.createUploadDiagnosticReporter({
+            attemptId,
+            expectedFileBytes: 100,
+            deadlineAt: now + 300_000,
+            stallMs: 90_000,
+            hook: { installed: true, installedAt: now },
+        });
+
+        try {
+            const route = await __test__.waitForPublishRoute(page, {
+                mode: 'api', attemptId, deadlineAt: now + 300_000, pollMs: 50_000, stallMs: 90_000, reporter,
+            });
+            expect(route).toMatchObject({ kind: 'api', video: { video_id: 'current-video' } });
+            expect(reporter.current()).toMatchObject({
+                phase: 'succeeded',
+                upload: { loaded: 100, total: 100, maxProgressGapMs: 150_000 },
+            });
+        } finally {
+            vi.restoreAllMocks();
+        }
+    });
+
+    it('waits beyond the soft stall after bytes complete and accepts a late TOS finish', async () => {
+        let now = 1_000;
+        vi.spyOn(Date, 'now').mockImplementation(() => now);
+        const attemptId = '00000000-0000-4000-8000-000000000002';
+        let read = 0;
+        const page = {
+            async evaluate(script) {
+                if (!String(script).includes('__ttUploadProgress')) return { ok: false, uploading: true };
+                read += 1;
+                return {
+                    video: read >= 3 ? { video_id: 'late-finish' } : null,
+                    attemptId,
+                    hookInstalled: true,
+                    pageAlive: true,
+                    targetHost: 'www.tiktok.com',
+                    telemetry: {
+                        loaded: 100,
+                        total: 100,
+                        activeRequests: 0,
+                        completedRequests: 1,
+                        bytesPossiblyCompleteAt: 1_000,
+                        xhr: { lastEvent: 'loadend', lastStatus: 200, errorCount: 0, abortCount: 0, loadendCount: 1 },
+                        tos: { finishReceived: read >= 3, finishReceivedAt: read >= 3 ? now : null, videoIdReceived: read >= 3 },
+                    },
+                };
+            },
+            async wait({ time }) { now += time * 1000; },
+        };
+        const reporter = __test__.createUploadDiagnosticReporter({
+            attemptId, expectedFileBytes: 100, deadlineAt: now + 300_000, stallMs: 90_000, hook: { installed: true },
+        });
+
+        try {
+            const route = await __test__.waitForPublishRoute(page, {
+                mode: 'api', attemptId, deadlineAt: now + 300_000, pollMs: 100_000, stallMs: 90_000, reporter,
+            });
+            expect(route).toMatchObject({ kind: 'api', video: { video_id: 'late-finish' } });
+            expect(now).toBe(201_000);
+        } finally {
+            vi.restoreAllMocks();
+        }
+    });
+
+    it('returns upload_finalize_timeout when bytes complete but finish never arrives', async () => {
+        let now = 1_000;
+        vi.spyOn(Date, 'now').mockImplementation(() => now);
+        const attemptId = '00000000-0000-4000-8000-000000000003';
+        const page = {
+            async evaluate(script) {
+                if (!String(script).includes('__ttUploadProgress')) return { ok: false, uploading: true };
+                return {
+                    attemptId,
+                    hookInstalled: true,
+                    pageAlive: true,
+                    targetHost: 'www.tiktok.com',
+                    telemetry: {
+                        loaded: 100,
+                        total: 100,
+                        activeRequests: 0,
+                        completedRequests: 1,
+                        bytesPossiblyCompleteAt: 1_000,
+                        xhr: { lastEvent: 'loadend', lastStatus: 200, errorCount: 0, abortCount: 0, loadendCount: 1 },
+                        tos: { finishReceived: false, finishReceivedAt: null, videoIdReceived: false },
+                    },
+                };
+            },
+            async wait({ time }) { now += time * 1000; },
+        };
+        const reporter = __test__.createUploadDiagnosticReporter({
+            attemptId, expectedFileBytes: 100, deadlineAt: now + 200_000, stallMs: 90_000, hook: { installed: true },
+        });
+
+        try {
+            await expect(__test__.waitForPublishRoute(page, {
+                mode: 'api', attemptId, deadlineAt: now + 200_000, pollMs: 100_000, stallMs: 90_000, reporter,
+            })).rejects.toMatchObject({
+                code: 'upload_finalize_timeout',
+                details: { tiktokUploadDiagnostics: { phase: 'awaiting_tos_finish', publicWriteStarted: false } },
+            });
+        } finally {
+            vi.restoreAllMocks();
+        }
+    });
+
+    it('fails immediately on correlated CDP network failure but not on XHR status zero alone', async () => {
+        let now = 1_000;
+        vi.spyOn(Date, 'now').mockImplementation(() => now);
+        const attemptId = '00000000-0000-4000-8000-000000000004';
+        const snapshot = {
+            attemptId,
+            hookInstalled: true,
+            pageAlive: true,
+            targetHost: 'www.tiktok.com',
+            telemetry: {
+                loaded: 1,
+                total: 100,
+                activeRequests: 0,
+                completedRequests: 1,
+                xhr: { lastEvent: 'loadend', lastStatus: 0, errorCount: 1, abortCount: 0, loadendCount: 1 },
+                tos: { finishReceived: false, finishReceivedAt: null, videoIdReceived: false },
+            },
+        };
+        const xhrOnlyPage = {
+            async evaluate(script) { return String(script).includes('__ttUploadProgress') ? snapshot : { ok: false }; },
+            async wait({ time }) { now += time * 1000; },
+        };
+        const xhrReporter = __test__.createUploadDiagnosticReporter({
+            attemptId, expectedFileBytes: 100, deadlineAt: now + 2_000, stallMs: 90_000, hook: { installed: true },
+        });
+
+        try {
+            await expect(__test__.waitForPublishRoute(xhrOnlyPage, {
+                mode: 'api', attemptId, deadlineAt: now + 2_000, pollMs: 1_000, reporter: xhrReporter,
+            })).rejects.toMatchObject({ code: 'upload_deadline_exceeded' });
+
+            const networkReporter = __test__.createUploadDiagnosticReporter({
+                attemptId, expectedFileBytes: 100, deadlineAt: now + 10_000, stallMs: 90_000, hook: { installed: true },
+            });
+            const networkPage = {
+                async evaluate(script) { return String(script).includes('__ttUploadProgress') ? snapshot : { ok: false }; },
+                async readNetworkCapture() { return [{ networkEvent: 'loading_failed', failureKind: 'proxy' }]; },
+                async wait({ time }) { now += time * 1000; },
+            };
+            await expect(__test__.waitForPublishRoute(networkPage, {
+                mode: 'api', attemptId, deadlineAt: now + 10_000, pollMs: 1_000, reporter: networkReporter,
+            })).rejects.toMatchObject({
+                code: 'upload_network_failed',
+                details: { tiktokUploadDiagnostics: { network: { failureKind: 'proxy' } } },
+            });
+        } finally {
+            vi.restoreAllMocks();
+        }
+    });
+
+    it('reconnects only the same target after a transient observation loss', async () => {
+        let now = 1_000;
+        vi.spyOn(Date, 'now').mockImplementation(() => now);
+        const attemptId = '00000000-0000-4000-8000-000000000005';
+        let reads = 0;
+        let reconnects = 0;
+        const page = {
+            async evaluate(script) {
+                if (!String(script).includes('__ttUploadProgress')) return { ok: false };
+                reads += 1;
+                if (reads === 1) throw new Error('CDP disconnected');
+                return {
+                    video: { video_id: 'after-reconnect' }, attemptId, hookInstalled: true,
+                    pageAlive: true, targetHost: 'www.tiktok.com',
+                };
+            },
+            async reconnectSameTarget() { reconnects += 1; return true; },
+            async startNetworkCapture() { return true; },
+            async wait({ time }) { now += time * 1000; },
+        };
+        const reporter = __test__.createUploadDiagnosticReporter({
+            attemptId, expectedFileBytes: 100, deadlineAt: now + 10_000, stallMs: 90_000, hook: { installed: true },
+        });
+
+        try {
+            await expect(__test__.waitForPublishRoute(page, {
+                mode: 'api', attemptId, deadlineAt: now + 10_000, pollMs: 1_000, reporter,
+            })).resolves.toMatchObject({ kind: 'api', video: { video_id: 'after-reconnect' } });
+            expect(reconnects).toBe(1);
+        } finally {
+            vi.restoreAllMocks();
+        }
+    });
+
+    it('returns upload_observation_lost for an attempt mismatch and never accepts the stale id', async () => {
+        let now = 1_000;
+        vi.spyOn(Date, 'now').mockImplementation(() => now);
+        const attemptId = '00000000-0000-4000-8000-000000000006';
+        const page = {
+            async evaluate(script) {
+                if (!String(script).includes('__ttUploadProgress')) return { ok: false };
+                return {
+                    video: { video_id: 'stale-video' }, attemptId: 'old-attempt', hookInstalled: true,
+                    pageAlive: true, targetHost: 'www.tiktok.com',
+                };
+            },
+            async wait({ time }) { now += time * 1000; },
+        };
+        const reporter = __test__.createUploadDiagnosticReporter({
+            attemptId, expectedFileBytes: 100, deadlineAt: now + 2_000, stallMs: 90_000, hook: { installed: true },
+        });
+
+        try {
+            await expect(__test__.waitForPublishRoute(page, {
+                mode: 'api', attemptId, deadlineAt: now + 2_000, pollMs: 1_000, reporter,
+            })).rejects.toMatchObject({
+                code: 'upload_observation_lost',
+                details: { tiktokUploadDiagnostics: { hook: { attemptMatch: false }, tos: { videoIdReceived: false } } },
+            });
+        } finally {
+            vi.restoreAllMocks();
+        }
+    });
+
+    it('emits bounded diagnostic JSONL without accepting extra sensitive fields', () => {
+        vi.stubEnv('OPENCLI_DIAGNOSTICS_JSONL', '1');
+        vi.stubEnv('OPENCLI_CDP_BROWSER_UUID', 'browser-uuid');
+        vi.stubEnv('OPENCLI_CDP_TARGET_ID', 'target-id');
+        const write = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+        const reporter = __test__.createUploadDiagnosticReporter({
+            attemptId: '00000000-0000-4000-8000-000000000007',
+            expectedFileBytes: 123,
+            deadlineAt: Date.now() + 10_000,
+            stallMs: 90_000,
+            hook: { installed: true },
+        });
+
+        try {
+            reporter.update({
+                phase: 'sending',
+                browser: { targetHost: 'www.tiktok.com', endpoint: 'ws://127.0.0.1/devtools/page/secret' },
+                network: { failureKind: 'proxy', rawError: 'proxy-password' },
+                tos: { videoIdReceived: false, videoId: 'sensitive-video-id' },
+            }, true);
+            const output = write.mock.calls.map(([chunk]) => String(chunk)).join('');
+            expect(output).toContain('OPENCLI_DIAGNOSTIC ');
+            expect(output).toContain('www.tiktok.com');
+            expect(output).not.toMatch(/endpoint|rawError|videoId"|sensitive-video-id|proxy-password|ws:\/\/|127\.0\.0\.1/);
+        } finally {
+            write.mockRestore();
+            vi.unstubAllEnvs();
+        }
+    });
+
+    it('waits for the shared upload deadline when no explicit failure is observed', async () => {
         let now = 1_000;
         vi.spyOn(Date, 'now').mockImplementation(() => now);
         const page = {
@@ -367,8 +687,8 @@ describe('tiktok publish — API path with DOM fallback', () => {
                 deadlineAt: now + 300_000,
                 pollMs: 60_000,
                 stallMs: 90_000,
-            })).rejects.toMatchObject({ code: 'upload_failed' });
-            expect(now).toBeLessThanOrEqual(181_000);
+            })).rejects.toMatchObject({ code: 'upload_deadline_exceeded' });
+            expect(now).toBe(301_000);
         } finally {
             vi.restoreAllMocks();
         }
@@ -392,8 +712,8 @@ describe('tiktok publish — API path with DOM fallback', () => {
         try {
             await expect(__test__.waitForPublishRoute(page, {
                 mode: 'auto', deadlineAt: now + 300_000, pollMs: 30_000, stallMs: 90_000,
-            })).rejects.toMatchObject({ code: 'upload_failed' });
-            expect(now).toBe(91_000);
+            })).rejects.toMatchObject({ code: 'upload_deadline_exceeded' });
+            expect(now).toBe(301_000);
         } finally {
             vi.restoreAllMocks();
         }
@@ -424,8 +744,8 @@ describe('tiktok publish — API path with DOM fallback', () => {
                 deadlineAt: now + 300_000,
                 pollMs: 30_000,
                 stallMs: 90_000,
-            })).rejects.toMatchObject({ code: 'upload_failed' });
-            expect(now).toBeGreaterThanOrEqual(151_000);
+            })).rejects.toMatchObject({ code: 'upload_deadline_exceeded' });
+            expect(now).toBe(301_000);
         } finally {
             vi.restoreAllMocks();
         }
@@ -450,7 +770,7 @@ describe('tiktok publish — API path with DOM fallback', () => {
                 attemptId: 'current-attempt',
                 deadlineAt: now + 2_000,
                 pollMs: 1_000,
-            })).rejects.toMatchObject({ code: 'upload_failed' });
+            })).rejects.toMatchObject({ code: 'upload_deadline_exceeded' });
         } finally {
             vi.restoreAllMocks();
         }
@@ -467,7 +787,7 @@ describe('tiktok publish — API path with DOM fallback', () => {
         });
     });
 
-    it('does not unlock the long upload budget from progress with a non-positive total', async () => {
+    it('still uses the shared hard deadline when progress total is non-positive', async () => {
         let now = 1_000;
         vi.spyOn(Date, 'now').mockImplementation(() => now);
         let loaded = 0;
@@ -484,8 +804,8 @@ describe('tiktok publish — API path with DOM fallback', () => {
         try {
             await expect(__test__.waitForPublishRoute(page, {
                 mode: 'auto', deadlineAt: now + 300_000, pollMs: 60_000, stallMs: 90_000,
-            })).rejects.toMatchObject({ code: 'upload_failed' });
-            expect(now).toBeLessThanOrEqual(181_000);
+            })).rejects.toMatchObject({ code: 'upload_deadline_exceeded' });
+            expect(now).toBe(301_000);
         } finally {
             vi.restoreAllMocks();
         }
@@ -566,8 +886,49 @@ describe('clickTikTokPublish — exit-dialog self-heal guard', () => {
             clickResults: [{ ok: true, text: 'post' }],
             guardResults: [{ exitDialog: false }],
         });
-        await expect(__test__.clickTikTokPublish(page)).resolves.toBeUndefined();
+        const state = { value: 'preparing' };
+        const reporter = __test__.createUploadDiagnosticReporter({
+            attemptId: '00000000-0000-4000-8000-000000000020',
+            expectedFileBytes: 1,
+            deadlineAt: Date.now() + 60_000,
+            stallMs: 90_000,
+            hook: { installed: true },
+        });
+        await expect(__test__.clickTikTokPublish(page, { state, reporter })).resolves.toBeUndefined();
         expect(calls.click).toBe(1);
+        expect(state.value).toBe('dom_write_started');
+        expect(reporter.current()).toMatchObject({ phase: 'public_write', publicWriteStarted: true });
+    });
+
+    it('keeps publicWriteStarted=false when the submit button never becomes clickable', async () => {
+        let now = 1_000;
+        vi.spyOn(Date, 'now').mockImplementation(() => now);
+        const state = { value: 'preparing' };
+        const reporter = __test__.createUploadDiagnosticReporter({
+            attemptId: '00000000-0000-4000-8000-000000000021',
+            expectedFileBytes: 1,
+            deadlineAt: now + 2_000,
+            stallMs: 90_000,
+            hook: { installed: true },
+        });
+        const page = {
+            async evaluateWithArgs() { return { disabled: true }; },
+            async evaluate() { return { done: true }; },
+            async wait({ time }) { now += time * 1000; },
+        };
+
+        try {
+            await expect(__test__.clickTikTokPublish(page, {
+                writeStartBy: now + 1_000,
+                deadlineAt: now + 2_000,
+                state,
+                reporter,
+            })).rejects.toMatchObject({ code: 'platform_error' });
+            expect(state.value).toBe('preparing');
+            expect(reporter.current().publicWriteStarted).toBe(false);
+        } finally {
+            vi.restoreAllMocks();
+        }
     });
 
     it('fails loudly when the click navigated somewhere that is neither upload nor content', async () => {

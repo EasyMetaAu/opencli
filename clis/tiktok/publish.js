@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { statSync } from 'node:fs';
 import { cli, Strategy } from '@jackwener/opencli/registry';
 import { AuthRequiredError, ArgumentError } from '@jackwener/opencli/errors';
 import {
@@ -36,6 +38,9 @@ const CAPTION_READY_POLL_MS = 500;
 const SUBMIT_TIMEOUT_MS = 90_000;
 const SUBMIT_POLL_MS = 1500;
 const UPLOAD_STALL_MS = 90_000;
+const UPLOAD_DIAGNOSTIC_PREFIX = 'OPENCLI_DIAGNOSTIC ';
+const UPLOAD_DIAGNOSTIC_HEARTBEAT_MS = 10_000;
+const UPLOAD_DIAGNOSTIC_MAX_FRAMES = 64;
 
 function remainingMs(deadlineAt) {
     return Math.max(0, deadlineAt - Date.now());
@@ -209,40 +214,266 @@ function buildTikTokUploadReadyProbeScript() {
     `;
 }
 
+function isoTime(value) {
+    const time = Number(value);
+    if (!Number.isFinite(time) || time <= 0) return null;
+    const date = new Date(time);
+    return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
+function nonNegativeInt(value) {
+    const number = Number(value);
+    return Number.isFinite(number) && number >= 0 ? Math.floor(number) : 0;
+}
+
+function safeIdentifier(value) {
+    const text = String(value || '').trim();
+    return /^[A-Za-z0-9_-]{1,160}$/.test(text) ? text : '';
+}
+
+function safeHost(value) {
+    const text = String(value || '').trim().toLowerCase();
+    return /^(?:[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?)(?:\.(?:[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?))*$/.test(text) ? text : '';
+}
+
+function cloneDiagnostic(value) {
+    return JSON.parse(JSON.stringify(value));
+}
+
+function createUploadDiagnosticReporter({ attemptId, expectedFileBytes, deadlineAt, stallMs, hook }) {
+    let frameCount = 0;
+    let lastEmittedAt = 0;
+    let lastPhase = '';
+    const diagnostics = {
+        schemaVersion: 1,
+        phase: 'preparing',
+        attemptId,
+        publicWriteStarted: false,
+        browser: {
+            uuid: safeIdentifier(process.env.OPENCLI_CDP_BROWSER_UUID),
+            targetId: safeIdentifier(process.env.OPENCLI_CDP_TARGET_ID),
+            targetHost: safeHost(process.env.OPENCLI_CDP_TARGET_HOST),
+            pageAlive: true,
+        },
+        hook: {
+            installed: hook?.installed === true || hook?.already === true,
+            attemptMatch: true,
+            installedAt: isoTime(hook?.installedAt),
+        },
+        upload: {
+            transport: null,
+            expectedFileBytes: nonNegativeInt(expectedFileBytes),
+            loaded: 0,
+            total: 0,
+            firstProgressAt: null,
+            lastProgressAt: null,
+            maxProgressGapMs: 0,
+            activeRequests: 0,
+            completedRequests: 0,
+            bytesPossiblyCompleteAt: null,
+        },
+        xhr: {
+            lastEvent: null,
+            lastStatus: null,
+            errorCount: 0,
+            abortCount: 0,
+            loadendCount: 0,
+        },
+        network: {
+            lastEvent: null,
+            lastHttpStatus: null,
+            failureKind: null,
+        },
+        tos: {
+            finishReceived: false,
+            finishReceivedAt: null,
+            videoIdReceived: false,
+        },
+        softStallMs: nonNegativeInt(stallMs),
+        uploadDeadlineAt: isoTime(deadlineAt),
+        lastSnapshotAt: new Date().toISOString(),
+    };
+
+    const emit = (force = false) => {
+        const now = Date.now();
+        const phaseChanged = diagnostics.phase !== lastPhase;
+        if (!force && !phaseChanged && now - lastEmittedAt < UPLOAD_DIAGNOSTIC_HEARTBEAT_MS) return;
+        if (frameCount >= UPLOAD_DIAGNOSTIC_MAX_FRAMES) return;
+        lastPhase = diagnostics.phase;
+        lastEmittedAt = now;
+        frameCount += 1;
+        if (process.env.OPENCLI_DIAGNOSTICS_JSONL === '1') {
+            process.stderr.write(`${UPLOAD_DIAGNOSTIC_PREFIX}${JSON.stringify(diagnostics)}\n`);
+        }
+    };
+
+    const nestedFields = {
+        browser: ['uuid', 'targetId', 'targetHost', 'pageAlive'],
+        hook: ['installed', 'attemptMatch', 'installedAt'],
+        upload: ['transport', 'expectedFileBytes', 'loaded', 'total', 'firstProgressAt', 'lastProgressAt', 'maxProgressGapMs', 'activeRequests', 'completedRequests', 'bytesPossiblyCompleteAt'],
+        xhr: ['lastEvent', 'lastStatus', 'errorCount', 'abortCount', 'loadendCount'],
+        network: ['lastEvent', 'lastHttpStatus', 'failureKind'],
+        tos: ['finishReceived', 'finishReceivedAt', 'videoIdReceived'],
+    };
+
+    const update = (patch, force = false) => {
+        if (patch.phase) diagnostics.phase = patch.phase;
+        if (patch.publicWriteStarted !== undefined) diagnostics.publicWriteStarted = patch.publicWriteStarted;
+        for (const [section, fields] of Object.entries(nestedFields)) {
+            if (!patch[section] || typeof patch[section] !== 'object') continue;
+            for (const field of fields) {
+                if (Object.hasOwn(patch[section], field)) diagnostics[section][field] = patch[section][field];
+            }
+        }
+        diagnostics.lastSnapshotAt = new Date().toISOString();
+        emit(force);
+        return cloneDiagnostic(diagnostics);
+    };
+
+    return {
+        update,
+        current: () => cloneDiagnostic(diagnostics),
+    };
+}
+
+function uploadDetails(reporter) {
+    return { tiktokUploadDiagnostics: reporter.current() };
+}
+
+function throwUploadFailure(reporter, code, message) {
+    const phase = code === PUBLISH_ERROR_CODES.uploadNetworkFailed
+        ? 'network_failed'
+        : code === PUBLISH_ERROR_CODES.uploadHttpFailed
+            ? 'http_failed'
+            : code === PUBLISH_ERROR_CODES.uploadObservationLost
+                ? 'observation_recovering'
+                : code === PUBLISH_ERROR_CODES.uploadFinalizeTimeout
+                    ? 'awaiting_tos_finish'
+                    : 'deadline_exceeded';
+    reporter.update({ phase }, true);
+    throwPublishFailure(code, message, undefined, uploadDetails(reporter));
+}
+
+function uploadTelemetryPatch(upload, localProgress) {
+    const telemetry = upload?.telemetry && typeof upload.telemetry === 'object' ? upload.telemetry : {};
+    const xhr = telemetry.xhr && typeof telemetry.xhr === 'object' ? telemetry.xhr : {};
+    const tos = telemetry.tos && typeof telemetry.tos === 'object' ? telemetry.tos : {};
+    const loaded = Math.max(nonNegativeInt(telemetry.loaded), nonNegativeInt(upload?.progress?.loaded));
+    const total = Math.max(nonNegativeInt(telemetry.total), nonNegativeInt(upload?.progress?.total));
+    return {
+        upload: {
+            transport: telemetry.transport === 'xhr' || telemetry.transport === 'fetch' ? telemetry.transport : null,
+            loaded,
+            total,
+            firstProgressAt: isoTime(telemetry.firstProgressAt ?? localProgress.firstProgressAt),
+            lastProgressAt: isoTime(telemetry.lastProgressAt ?? localProgress.lastProgressAt),
+            maxProgressGapMs: Math.max(nonNegativeInt(telemetry.maxProgressGapMs), nonNegativeInt(localProgress.maxProgressGapMs)),
+            activeRequests: nonNegativeInt(telemetry.activeRequests),
+            completedRequests: nonNegativeInt(telemetry.completedRequests),
+            bytesPossiblyCompleteAt: isoTime(telemetry.bytesPossiblyCompleteAt),
+        },
+        xhr: {
+            lastEvent: ['progress', 'error', 'abort', 'loadend'].includes(xhr.lastEvent) ? xhr.lastEvent : null,
+            lastStatus: Number.isInteger(Number(xhr.lastStatus)) && Number(xhr.lastStatus) >= 0 && Number(xhr.lastStatus) <= 599
+                ? Number(xhr.lastStatus)
+                : null,
+            errorCount: nonNegativeInt(xhr.errorCount),
+            abortCount: nonNegativeInt(xhr.abortCount),
+            loadendCount: nonNegativeInt(xhr.loadendCount),
+        },
+        tos: {
+            finishReceived: tos.finishReceived === true,
+            finishReceivedAt: isoTime(tos.finishReceivedAt),
+            videoIdReceived: tos.videoIdReceived === true,
+        },
+    };
+}
+
+async function updateNetworkDiagnostics(page, reporter) {
+    if (!page.readNetworkCapture) return;
+    const entries = await page.readNetworkCapture();
+    if (!Array.isArray(entries)) return;
+    for (const raw of entries) {
+        if (!raw || typeof raw !== 'object') continue;
+        const status = Number(raw.responseStatus);
+        const failureKind = ['proxy', 'tunnel', 'dns', 'tls', 'timeout', 'reset', 'aborted', 'other'].includes(raw.failureKind)
+            ? raw.failureKind
+            : null;
+        const lastEvent = ['request_started', 'response_received', 'loading_finished', 'loading_failed'].includes(raw.networkEvent)
+            ? raw.networkEvent
+            : null;
+        reporter.update({
+            network: {
+                ...(lastEvent ? { lastEvent } : {}),
+                ...(Number.isInteger(status) && status >= 100 && status <= 599 ? { lastHttpStatus: status } : {}),
+                ...(failureKind ? { failureKind } : {}),
+            },
+        });
+    }
+}
+
 async function waitForPublishRoute(page, {
     mode = 'auto',
     deadlineAt,
     attemptId = '',
     pollMs = READY_POLL_MS,
     stallMs = UPLOAD_STALL_MS,
+    reporter,
 } = {}) {
+    if (mode === 'dom') {
+        while (Date.now() < deadlineAt) {
+            const dom = await page.evaluate(buildTikTokUploadReadyProbeScript());
+            if (dom?.ok) return { kind: 'dom', diagnostics: reporter?.current() };
+            classifyPlatformFailure(PLATFORM, DOMAIN, dom, 'TikTok upload failed');
+            await page.wait({ time: Math.min(pollMs, remainingMs(deadlineAt)) / 1000 });
+        }
+        if (reporter) throwUploadFailure(reporter, PUBLISH_ERROR_CODES.uploadDeadlineExceeded, 'TikTok DOM upload did not become publishable before the upload deadline');
+        throwPublishFailure(PUBLISH_ERROR_CODES.uploadDeadlineExceeded, 'TikTok DOM upload did not become publishable before the upload deadline');
+    }
+
     let lastLoaded = -1;
     let lastProgressUpdatedAt = -1;
     let lastAdvancedAt = Date.now();
-    let hasProgressSignal = false;
-    const legacyDeadline = phaseDeadline(deadlineAt, READY_TIMEOUT_MS);
+    const localProgress = { firstProgressAt: null, lastProgressAt: null, maxProgressGapMs: 0 };
+    let observationLost = false;
 
     while (Date.now() < deadlineAt) {
-        let upload = mode === 'dom'
-            ? { video: null, progress: null }
-            : await readUploadSnapshot(page).catch(() => ({ video: null, progress: null }));
+        let upload;
+        try {
+            upload = await readUploadSnapshot(page);
+            observationLost = false;
+        } catch {
+            observationLost = true;
+            reporter?.update({
+                phase: 'observation_recovering',
+                browser: { pageAlive: false },
+                network: { lastEvent: 'cdp_disconnected', failureKind: 'cdp_disconnected' },
+            }, true);
+            const reconnected = await page.reconnectSameTarget?.().catch(() => false) ?? false;
+            if (reconnected) {
+                await page.startNetworkCapture?.('/upload/v1/tos-').catch(() => false);
+            }
+            await page.wait({ time: Math.min(pollMs, remainingMs(deadlineAt)) / 1000 });
+            continue;
+        }
         // Once this invocation has fenced an upload with an attempt id, a snapshot
         // without that same identity is unsafe: it may be a stale persistent-tab
         // video id from an earlier upload. Fail closed instead of writing it.
         if (attemptId && upload.attemptId !== attemptId) {
-            upload = { video: null, progress: null };
+            observationLost = true;
+            reporter?.update({
+                phase: 'observation_recovering',
+                browser: { pageAlive: true, targetHost: safeHost(upload.targetHost) },
+                hook: { installed: upload.hookInstalled === true, attemptMatch: false },
+                network: { lastEvent: 'target_lost', failureKind: 'page_lost' },
+            }, true);
+            await page.wait({ time: Math.min(pollMs, remainingMs(deadlineAt)) / 1000 });
+            continue;
         }
-        if (upload.video?.video_id) return { kind: 'api', video: upload.video };
-
-        if (mode !== 'api') {
-            const dom = await page.evaluate(buildTikTokUploadReadyProbeScript());
-            if (dom?.ok) return { kind: 'dom' };
-            classifyPlatformFailure(PLATFORM, DOMAIN, dom, 'TikTok upload failed');
-        }
+        if (upload.hookInstalled !== true) observationLost = true;
 
         const loaded = upload.progress?.loaded;
         const validProgress = Number.isFinite(loaded) && Number.isFinite(upload.progress?.total) && upload.progress.total > 0 && loaded >= 0;
-        if (validProgress) hasProgressSignal = true;
         if (validProgress) {
             const updatedAt = Number(upload.progress?.updatedAt);
             // XHR chunks commonly reset `loaded` to zero for each request. A
@@ -250,22 +481,111 @@ async function waitForPublishRoute(page, {
             // when the numeric counter is lower than the previous chunk.
             if (Number.isFinite(updatedAt) && updatedAt > lastProgressUpdatedAt) {
                 lastProgressUpdatedAt = updatedAt;
+                if (localProgress.lastProgressAt !== null) {
+                    localProgress.maxProgressGapMs = Math.max(localProgress.maxProgressGapMs, Date.now() - localProgress.lastProgressAt);
+                }
+                localProgress.firstProgressAt ??= Date.now();
+                localProgress.lastProgressAt = Date.now();
                 lastAdvancedAt = Date.now();
             } else if (loaded > lastLoaded) {
+                if (localProgress.lastProgressAt !== null) {
+                    localProgress.maxProgressGapMs = Math.max(localProgress.maxProgressGapMs, Date.now() - localProgress.lastProgressAt);
+                }
+                localProgress.firstProgressAt ??= Date.now();
+                localProgress.lastProgressAt = Date.now();
                 lastAdvancedAt = Date.now();
             }
             if (loaded > lastLoaded) lastLoaded = loaded;
         }
-        if (hasProgressSignal && Date.now() - lastAdvancedAt >= stallMs) {
-            throwPublishFailure(PUBLISH_ERROR_CODES.uploadFailed, `TikTok upload made no progress for ${Math.round(stallMs / 1000)}s`);
+
+        const telemetryPatch = uploadTelemetryPatch(upload, localProgress);
+        const bytesPossiblyComplete = Boolean(telemetryPatch.upload.bytesPossiblyCompleteAt)
+            || (telemetryPatch.upload.activeRequests === 0
+                && telemetryPatch.upload.completedRequests > 0
+                && telemetryPatch.upload.total > 0
+                && telemetryPatch.upload.loaded >= telemetryPatch.upload.total);
+        const stalled = Date.now() - lastAdvancedAt >= stallMs;
+        const phase = observationLost
+            ? 'observation_recovering'
+            : bytesPossiblyComplete
+                ? 'awaiting_tos_finish'
+                : stalled ? 'stalled_observing' : 'sending';
+        reporter?.update({
+            phase,
+            browser: { pageAlive: upload.pageAlive === true, targetHost: safeHost(upload.targetHost) },
+            hook: { installed: upload.hookInstalled === true, attemptMatch: true },
+            ...telemetryPatch,
+        });
+
+        try {
+            if (reporter) await updateNetworkDiagnostics(page, reporter);
+        } catch {
+            observationLost = true;
+            reporter?.update({
+                phase: 'observation_recovering',
+                network: { lastEvent: 'cdp_disconnected', failureKind: 'cdp_disconnected' },
+            }, true);
         }
 
-        if (!hasProgressSignal && Date.now() >= legacyDeadline) break;
+        if (upload.video?.video_id && (!attemptId || upload.hookInstalled === true)) {
+            reporter?.update({
+                phase: 'succeeded',
+                tos: {
+                    finishReceived: true,
+                    finishReceivedAt: telemetryPatch.tos.finishReceivedAt ?? new Date().toISOString(),
+                    videoIdReceived: true,
+                },
+            }, true);
+            return { kind: 'api', video: upload.video, diagnostics: reporter?.current() };
+        }
 
-        const activeDeadline = hasProgressSignal ? deadlineAt : legacyDeadline;
-        await page.wait({ time: Math.min(pollMs, remainingMs(activeDeadline)) / 1000 });
+        // `auto` keeps the historical contract: prefer the current-attempt API
+        // receipt, but if TikTok's editor is already publishable and the TOS hook
+        // did not yield a video id, continue through the DOM path. This probe is
+        // read-only and happens before either public-write boundary.
+        if (mode === 'auto') {
+            const dom = await page.evaluate(buildTikTokUploadReadyProbeScript());
+            if (dom?.ok) {
+                reporter?.update({ phase: 'succeeded' }, true);
+                return { kind: 'dom', diagnostics: reporter?.current() };
+            }
+            classifyPlatformFailure(PLATFORM, DOMAIN, dom, 'TikTok upload failed');
+        }
+
+        const current = reporter?.current();
+        // XHR error/status=0 alone is not enough to attribute a transport failure:
+        // navigation and target teardown emit the same browser events. Require the
+        // correlated CDP Network.loadingFailed signal before ending the upload early.
+        const networkFailure = current?.network?.lastEvent === 'loading_failed'
+            && !['aborted', 'page_lost', 'cdp_disconnected'].includes(current.network.failureKind);
+        if (networkFailure) {
+            throwUploadFailure(reporter, PUBLISH_ERROR_CODES.uploadNetworkFailed, 'TikTok TOS upload request failed before the public write');
+        }
+        const httpStatus = current?.network?.lastHttpStatus ?? current?.xhr?.lastStatus;
+        if (Number.isInteger(httpStatus) && httpStatus >= 400) {
+            reporter?.update({ phase: 'http_failed' }, true);
+            throwPublishFailure(
+                PUBLISH_ERROR_CODES.uploadHttpFailed,
+                `TikTok TOS upload returned HTTP ${httpStatus}`,
+                undefined,
+                uploadDetails(reporter),
+            );
+        }
+
+        await page.wait({ time: Math.min(pollMs, remainingMs(deadlineAt)) / 1000 });
     }
-    throwPublishFailure(PUBLISH_ERROR_CODES.uploadFailed, 'TikTok upload did not become publishable before the command deadline');
+
+    if (!reporter) {
+        throwPublishFailure(PUBLISH_ERROR_CODES.uploadDeadlineExceeded, 'TikTok upload did not become publishable before the upload deadline');
+    }
+    const final = reporter.current();
+    if (observationLost || final.phase === 'observation_recovering') {
+        throwUploadFailure(reporter, PUBLISH_ERROR_CODES.uploadObservationLost, 'TikTok upload observation was lost until the upload deadline');
+    }
+    if (final.phase === 'awaiting_tos_finish' || final.upload.bytesPossiblyCompleteAt) {
+        throwUploadFailure(reporter, PUBLISH_ERROR_CODES.uploadFinalizeTimeout, 'TikTok upload bytes completed but the TOS finish response did not arrive before the upload deadline');
+    }
+    throwUploadFailure(reporter, PUBLISH_ERROR_CODES.uploadDeadlineExceeded, 'TikTok upload did not complete before the upload deadline');
 }
 
 async function waitForUploadReady(page, deadlineAt = Date.now() + READY_TIMEOUT_MS) {
@@ -570,6 +890,7 @@ async function clickTikTokPublish(page, {
     writeStartBy = Date.now() + SUBMIT_TIMEOUT_MS,
     deadlineAt = writeStartBy,
     state = { value: 'preparing' },
+    reporter,
 } = {}) {
     // Scheduled primary button is "预约发布" / "Schedule"; immediate is "Post now" / "Post".
     // Scheduled labels deliberately OMIT the bare "Post"/"Publish"/"发布" fallbacks: while
@@ -647,11 +968,13 @@ async function clickTikTokPublish(page, {
             // The click and the CDP response can race. Conservatively cross the write
             // redline so callers never retry another route after a lost response.
             state.value = 'dom_write_started';
+            reporter?.update({ phase: 'public_write', publicWriteStarted: true }, true);
             throw error;
         }
         if (result?.disabled) sawDisabled = true;
         if (result?.ok) {
             state.value = 'dom_write_started';
+            reporter?.update({ phase: 'public_write', publicWriteStarted: true }, true);
             // Self-heal guard: if the click still landed on a nav item, TikTok pops the
             // "Are you sure you want to exit?" modal a beat later — dismiss it via
             // Cancel/取消 and treat the click as failed so polling resumes. Keyed on
@@ -685,6 +1008,7 @@ async function clickTikTokPublish(page, {
             }
             if (guard?.exitDialog) {
                 state.value = 'preparing';
+                reporter?.update({ phase: 'preparing', publicWriteStarted: false }, true);
                 if (process.env.OPENCLI_DEBUG_PUBLISH) {
                     process.stderr.write(`[tiktok publish][debug] click ${JSON.stringify(result)} popped the exit dialog (dismissed=${guard.dismissed}); re-polling\n`);
                 }
@@ -786,7 +1110,7 @@ async function waitForTikTokPublishResult(page, { scheduled = false, deadlineAt 
 // TOS upload response through CDP network capture, then POST the publish/schedule
 // request directly — no calendar, no timepicker, no publish-button DOM. Requires the
 // network capture to be armed BEFORE the upload is triggered.
-async function publishViaApi(page, { caption, scheduleEpochSec, privacy, video, state }) {
+async function publishViaApi(page, { caption, scheduleEpochSec, privacy, video, state, reporter }) {
     const body = buildProjectPostBody({
         creationId: generateCreationId(),
         videoId: video.video_id,
@@ -794,16 +1118,18 @@ async function publishViaApi(page, { caption, scheduleEpochSec, privacy, video, 
         scheduleTime: scheduleEpochSec,
         privacy,
     });
+    reporter?.update({ phase: 'public_write', publicWriteStarted: true }, true);
     state.value = 'api_write_started';
     const result = await projectPost(page, body);
     if (result.outcome !== 'succeeded') return result;
+    reporter?.update({ phase: 'succeeded' }, true);
     return { ...result, url: `https://www.tiktok.com/@me/video/${result.item_id}` };
 }
 
 // ── DOM path (fallback) ────────────────────────────────────────────────────────
 // The original browser-automation flow, unchanged: wait for the editor, type the
 // caption into DraftJS, drive the schedule pickers, click publish, read the result.
-async function publishViaDom(page, { caption, schedule, writeStartBy, deadlineAt, state }) {
+async function publishViaDom(page, { caption, schedule, writeStartBy, deadlineAt, state, reporter }) {
     await fillTikTokCaption(page, caption, writeStartBy);
     const scheduled = Boolean(schedule);
     let scheduledInfo = null;
@@ -814,8 +1140,9 @@ async function publishViaDom(page, { caption, schedule, writeStartBy, deadlineAt
         throwPublishFailure(PUBLISH_ERROR_CODES.platformError, 'TikTok publish preparation exhausted the command deadline before clicking publish');
     }
     try {
-        await clickTikTokPublish(page, { scheduled, writeStartBy, deadlineAt, state });
+        await clickTikTokPublish(page, { scheduled, writeStartBy, deadlineAt, state, reporter });
         const publishResult = await waitForTikTokPublishResult(page, { scheduled, deadlineAt });
+        reporter?.update({ phase: 'succeeded' }, true);
         const message = scheduledInfo
             ? `TikTok scheduled for ${scheduledInfo.selectedDate} ${scheduledInfo.selectedTime} (${scheduledInfo.tz})`
                 + (scheduledInfo.rounded ? `; requested ${scheduledInfo.requested}, snapped to nearest available slot` : '')
@@ -874,13 +1201,49 @@ export const publishCommand = cli({
         await dismissTikTokDraftRestoreDialog(page, writeStartBy);
         // Install the page-side vid hook AFTER navigation (fresh context) but BEFORE the
         // upload, so the API path can read the vid from the TOS finish response.
-        if (canApi) {
-            await installVidHook(page).catch(() => {});
+        const hook = canApi
+            ? await installVidHook(page).catch(() => ({ installed: false }))
+            : { installed: false };
+        const attemptId = randomUUID();
+        const reset = await resetUploadCapture(page, attemptId);
+        const reporter = createUploadDiagnosticReporter({
+            attemptId,
+            expectedFileBytes: statSync(input.videoPath).size,
+            deadlineAt: uploadDeadlineAt,
+            stallMs: UPLOAD_STALL_MS,
+            hook,
+        });
+        reporter.update({
+            phase: 'preparing',
+            hook: {
+                installed: hook?.installed === true || hook?.already === true,
+                attemptMatch: reset?.attemptId === attemptId,
+                installedAt: isoTime(reset?.installedAt ?? hook?.installedAt),
+            },
+        }, true);
+
+        let effectiveMode = mode;
+        const hookReady = (hook?.installed === true || hook?.already === true)
+            && reset?.attemptId === attemptId
+            && reset?.hookInstalled === true;
+        if (canApi && !hookReady) {
+            if (mode === 'api') {
+                throwUploadFailure(reporter, PUBLISH_ERROR_CODES.uploadObservationLost, 'TikTok upload hook could not be installed before file injection');
+            }
+            effectiveMode = 'dom';
         }
-        const attemptId = generateCreationId();
-        await resetUploadCapture(page, attemptId);
+        if (effectiveMode !== 'dom') {
+            await page.startNetworkCapture?.('/upload/v1/tos-').catch(() => false);
+            await page.readNetworkCapture?.().catch(() => []);
+        }
         await setFileInput(page, [input.videoPath], FILE_SELECTORS, PLATFORM, Math.min(45_000, remainingMs(writeStartBy)));
-        const route = await waitForPublishRoute(page, { mode, deadlineAt: uploadDeadlineAt, attemptId });
+        reporter.update({ phase: 'sending' }, true);
+        const route = await waitForPublishRoute(page, {
+            mode: effectiveMode,
+            deadlineAt: uploadDeadlineAt,
+            attemptId,
+            reporter,
+        });
 
         if (route.kind === 'api') {
             const apiResult = await publishViaApi(page, {
@@ -889,24 +1252,25 @@ export const publishCommand = cli({
                 privacy: input.privacy,
                 video: route.video,
                 state,
+                reporter,
             });
             if (apiResult.outcome === 'unknown') {
-                return unknownResult(PLATFORM, `TikTok API publish outcome is unknown: ${apiResult.message}`);
+                return unknownResult(PLATFORM, `TikTok API publish outcome is unknown: ${apiResult.message}`, { details: uploadDetails(reporter) });
             }
             if (apiResult.outcome === 'rejected') {
-                throwPublishFailure(PUBLISH_ERROR_CODES.platformError, apiResult.message);
+                throwPublishFailure(PUBLISH_ERROR_CODES.platformError, apiResult.message, undefined, uploadDetails(reporter));
             }
             const message = scheduleEpochSec
                 ? `TikTok scheduled via API for ${new Date(scheduleEpochSec * 1000).toISOString()} (item ${apiResult.item_id})`
                 : `TikTok published via API (item ${apiResult.item_id})`;
-            return successResult(PLATFORM, message, { url: apiResult.url, draft: false });
+            return successResult(PLATFORM, message, { url: apiResult.url, draft: false, details: uploadDetails(reporter) });
         }
 
-        const domResult = await publishViaDom(page, { caption, schedule: input.schedule, writeStartBy, deadlineAt, state });
+        const domResult = await publishViaDom(page, { caption, schedule: input.schedule, writeStartBy, deadlineAt, state, reporter });
         if (domResult.outcome === 'unknown') {
-            return unknownResult(PLATFORM, `TikTok DOM publish outcome is unknown: ${domResult.message}`);
+            return unknownResult(PLATFORM, `TikTok DOM publish outcome is unknown: ${domResult.message}`, { details: uploadDetails(reporter) });
         }
-        return successResult(PLATFORM, domResult.message, { url: domResult.url, draft: false });
+        return successResult(PLATFORM, domResult.message, { url: domResult.url, draft: false, details: uploadDetails(reporter) });
     },
 });
 
@@ -922,4 +1286,5 @@ export const __test__ = {
     dismissTikTokDraftRestoreDialog,
     waitForPublishRoute,
     publishDeadlines,
+    createUploadDiagnosticReporter,
 };

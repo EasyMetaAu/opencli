@@ -7,17 +7,22 @@ export const SUPPORTED_COVER_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.we
 
 export const PUBLISH_ERROR_CODES = {
     uploadFailed: 'upload_failed',
+    uploadNetworkFailed: 'upload_network_failed',
+    uploadHttpFailed: 'upload_http_failed',
+    uploadDeadlineExceeded: 'upload_deadline_exceeded',
+    uploadFinalizeTimeout: 'upload_finalize_timeout',
+    uploadObservationLost: 'upload_observation_lost',
     platformError: 'platform_error',
     browserUnsupported: 'browser_unsupported',
     outcomeUnknown: 'publish_outcome_unknown',
 };
 
-export function publishFailure(code, message, hint) {
-    return new CliError(code, message, hint);
+export function publishFailure(code, message, hint, details) {
+    return new CliError(code, message, hint, undefined, details);
 }
 
-export function throwPublishFailure(code, message, hint) {
-    throw publishFailure(code, message, hint);
+export function throwPublishFailure(code, message, hint, details) {
+    throw publishFailure(code, message, hint, details);
 }
 
 function normalizeText(value) {
@@ -140,7 +145,7 @@ export function successResult(platform, message, extra = {}) {
     }];
 }
 
-export function unknownResult(platform, message) {
+export function unknownResult(platform, message, extra = {}) {
     return [{
         ok: false,
         platform,
@@ -150,6 +155,7 @@ export function unknownResult(platform, message) {
         message,
         url: '',
         draft: false,
+        ...extra,
     }];
 }
 

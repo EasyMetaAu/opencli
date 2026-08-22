@@ -111,20 +111,81 @@ function installVidHookScript() {
     return `
     (() => {
       try {
-        if (window.__ttVidHookInstalled) return { already: true };
+        if (window.__ttVidHookInstalled) return { already: true, installedAt: window.__ttVidHookInstalledAt || null };
         window.__ttUploadVid = window.__ttUploadVid || null;
         window.__ttUploadProgress = window.__ttUploadProgress || null;
+        const newTelemetry = (attemptId) => ({
+          attemptId,
+          transport: null,
+          installed: true,
+          installedAt: window.__ttVidHookInstalledAt || Date.now(),
+          loaded: 0,
+          total: 0,
+          firstProgressAt: null,
+          lastProgressAt: null,
+          maxProgressGapMs: 0,
+          activeRequests: 0,
+          completedRequests: 0,
+          bytesPossiblyCompleteAt: null,
+          xhr: { lastEvent: null, lastStatus: null, errorCount: 0, abortCount: 0, loadendCount: 0 },
+          tos: { finishReceived: false, finishReceivedAt: null, videoIdReceived: false },
+        });
+        window.__ttCreateUploadTelemetry = newTelemetry;
+        const telemetryFor = (attempt) => {
+          if (window.__ttUploadAttempt !== attempt) return null;
+          if (!window.__ttUploadTelemetry || window.__ttUploadTelemetry.attemptId !== attempt) {
+            window.__ttUploadTelemetry = newTelemetry(attempt);
+          }
+          return window.__ttUploadTelemetry;
+        };
+        const beginRequest = (attempt, transport) => {
+          const telemetry = telemetryFor(attempt);
+          if (!telemetry) return;
+          telemetry.transport = transport;
+          telemetry.activeRequests += 1;
+          telemetry.bytesPossiblyCompleteAt = null;
+        };
+        const markXhr = (attempt, event, status) => {
+          const telemetry = telemetryFor(attempt);
+          if (!telemetry) return;
+          telemetry.xhr.lastEvent = event;
+          const numericStatus = Number(status);
+          telemetry.xhr.lastStatus = Number.isFinite(numericStatus) && numericStatus >= 0 && numericStatus <= 599 ? numericStatus : null;
+          if (event === 'error') telemetry.xhr.errorCount += 1;
+          if (event === 'abort') telemetry.xhr.abortCount += 1;
+          if (event === 'loadend') telemetry.xhr.loadendCount += 1;
+        };
+        const completeRequest = (attempt, status) => {
+          const telemetry = telemetryFor(attempt);
+          if (!telemetry) return;
+          telemetry.activeRequests = Math.max(0, telemetry.activeRequests - 1);
+          telemetry.completedRequests += 1;
+          markXhr(attempt, 'loadend', status);
+          if (telemetry.activeRequests === 0 && telemetry.total > 0 && telemetry.loaded >= telemetry.total) {
+            telemetry.bytesPossiblyCompleteAt = telemetry.bytesPossiblyCompleteAt || Date.now();
+          }
+        };
         const grab = (text, attempt) => {
           if (window.__ttUploadAttempt !== attempt) return;
           if (!text || text.indexOf('post_upload_resp') === -1) return;
           try {
             const j = JSON.parse(text);
-            const r = j && j.data && j.data.post_upload_resp && j.data.post_upload_resp.results && j.data.post_upload_resp.results[0];
+            const finish = j && j.data && j.data.post_upload_resp;
+            if (!finish) return;
+            const telemetry = telemetryFor(attempt);
+            if (telemetry) {
+              telemetry.tos.finishReceived = true;
+              telemetry.tos.finishReceivedAt = telemetry.tos.finishReceivedAt || Date.now();
+            }
+            const r = finish.results && finish.results[0];
             if (r && r.vid) {
               window.__ttUploadVid = { video_id: r.vid,
                 width: (r.video_meta && r.video_meta.Width) || 0,
                 height: (r.video_meta && r.video_meta.Height) || 0,
                 duration: (r.video_meta && r.video_meta.Duration) || 0 };
+              if (telemetry) {
+                telemetry.tos.videoIdReceived = true;
+              }
             }
           } catch (e) {}
         };
@@ -135,10 +196,17 @@ function installVidHookScript() {
             window.fetch = function (...a) {
               const u = (a[0] && a[0].url) || String(a[0] || '');
               const attempt = window.__ttUploadAttempt;
+              if (!isTos(u)) return of.apply(this, a);
+              beginRequest(attempt, 'fetch');
+              let status = null;
               return of.apply(this, a).then((res) => {
-                if (isTos(u)) { try { res.clone().text().then((text) => grab(text, attempt)).catch(() => {}); } catch (e) {} }
+                status = res.status;
+                try { res.clone().text().then((text) => grab(text, attempt)).catch(() => {}); } catch (e) {}
                 return res;
-              });
+              }).catch((error) => {
+                markXhr(attempt, 'error', status);
+                throw error;
+              }).finally(() => completeRequest(attempt, status));
             };
         }
         // XMLHttpRequest (webmssdk uploader uses XHR)
@@ -150,32 +218,63 @@ function installVidHookScript() {
           OX.prototype.send = function () {
             const attempt = window.__ttUploadAttempt;
             let requestLoaded = 0;
-            if (isTos(this.__ttUrl) && this.upload) {
+            let requestTotal = 0;
+            let completed = false;
+            const tos = isTos(this.__ttUrl);
+            if (tos) beginRequest(attempt, 'xhr');
+            if (tos && this.upload) {
               this.upload.addEventListener('progress', (event) => {
                 if (window.__ttUploadAttempt !== attempt) return;
                 const nextRequestLoaded = Math.max(0, Number(event.loaded) || 0);
                 const delta = Math.max(0, nextRequestLoaded - requestLoaded);
                 requestLoaded = Math.max(requestLoaded, nextRequestLoaded);
                 if (delta === 0) return;
-                const previous = window.__ttUploadProgress || { loaded: 0, total: 0 };
-                const aggregateLoaded = (Number(previous.loaded) || 0) + delta;
+                const telemetry = telemetryFor(attempt);
+                if (!telemetry) return;
+                const now = Date.now();
+                const nextRequestTotal = event.lengthComputable ? Math.max(0, Number(event.total) || 0) : requestTotal;
+                const totalDelta = Math.max(0, nextRequestTotal - requestTotal);
+                requestTotal = Math.max(requestTotal, nextRequestTotal);
+                telemetry.loaded += delta;
+                telemetry.total += totalDelta;
+                if (telemetry.lastProgressAt !== null) {
+                  telemetry.maxProgressGapMs = Math.max(telemetry.maxProgressGapMs, now - telemetry.lastProgressAt);
+                }
+                telemetry.firstProgressAt = telemetry.firstProgressAt || now;
+                telemetry.lastProgressAt = now;
+                telemetry.xhr.lastEvent = 'progress';
                 window.__ttUploadProgress = {
-                  loaded: aggregateLoaded,
-                  total: event.lengthComputable
-                    ? Math.max(Number(previous.total) || 0, Number(event.total) || 0, aggregateLoaded)
-                    : (Number(previous.total) || 0),
-                  updatedAt: Date.now(),
+                  loaded: telemetry.loaded,
+                  total: telemetry.total,
+                  updatedAt: now,
                 };
               });
             }
+            const finish = () => {
+              if (completed || !tos) return;
+              completed = true;
+              completeRequest(attempt, this.status);
+            };
+            this.addEventListener('error', () => { if (tos) markXhr(attempt, 'error', this.status); });
+            this.addEventListener('abort', () => { if (tos) markXhr(attempt, 'abort', this.status); });
+            this.addEventListener('loadend', finish);
             this.addEventListener('load', function () {
-              try { if (isTos(this.__ttUrl)) grab(this.responseText, attempt); } catch (e) {}
+              try { if (tos) grab(this.responseText, attempt); } catch (e) {}
             });
-            return oSend.apply(this, arguments);
+            try {
+              return oSend.apply(this, arguments);
+            } catch (error) {
+              if (tos) {
+                markXhr(attempt, 'error', this.status);
+                finish();
+              }
+              throw error;
+            }
           };
         }
+        window.__ttVidHookInstalledAt = Date.now();
         window.__ttVidHookInstalled = true;
-        return { installed: true };
+        return { installed: true, installedAt: window.__ttVidHookInstalledAt };
       } catch (e) { return { err: String(e && e.message || e) }; }
     })()
   `;
@@ -193,13 +292,30 @@ function resetUploadCaptureScript(attemptId) {
       window.__ttUploadAttempt = ${JSON.stringify(attemptId)};
       window.__ttUploadVid = null;
       window.__ttUploadProgress = null;
-      return { attemptId: window.__ttUploadAttempt };
+      window.__ttUploadTelemetry = typeof window.__ttCreateUploadTelemetry === 'function'
+        ? window.__ttCreateUploadTelemetry(window.__ttUploadAttempt)
+        : {
+          attemptId: window.__ttUploadAttempt,
+          transport: null,
+          installed: Boolean(window.__ttVidHookInstalled),
+          installedAt: window.__ttVidHookInstalledAt || null,
+          loaded: 0, total: 0, firstProgressAt: null, lastProgressAt: null, maxProgressGapMs: 0,
+          activeRequests: 0, completedRequests: 0, bytesPossiblyCompleteAt: null,
+          xhr: { lastEvent: null, lastStatus: null, errorCount: 0, abortCount: 0, loadendCount: 0 },
+          tos: { finishReceived: false, finishReceivedAt: null, videoIdReceived: false },
+        };
+      return {
+        attemptId: window.__ttUploadAttempt,
+        hookInstalled: Boolean(window.__ttVidHookInstalled),
+        installedAt: window.__ttVidHookInstalledAt || null,
+      };
     })()`;
 }
 
 export async function resetUploadCapture(page, attemptId) {
-    await page.evaluate(resetUploadCaptureScript(attemptId));
-    return attemptId;
+    let result = await page.evaluate(resetUploadCaptureScript(attemptId));
+    if (result && typeof result === 'object' && 'session' in result && 'data' in result) result = result.data;
+    return result;
 }
 
 /** Read the vid captured by the page hook, or null. */
@@ -213,15 +329,23 @@ export async function readUploadSnapshot(page) {
       video: window.__ttUploadVid || null,
       progress: window.__ttUploadProgress || null,
       attemptId: window.__ttUploadAttempt || '',
+      telemetry: window.__ttUploadTelemetry || null,
+      hookInstalled: Boolean(window.__ttVidHookInstalled),
+      targetHost: location.hostname || '',
+      pageAlive: true,
     })`);
     if (r && typeof r === 'object' && 'session' in r && 'data' in r) r = r.data;
-    if (r?.video_id) return { video: r, progress: null, attemptId: '' };
+    if (r?.video_id) return { video: r, progress: null, attemptId: '', telemetry: null, hookInstalled: false, targetHost: '', pageAlive: true };
     return {
         video: r?.video?.video_id ? r.video : null,
         progress: r?.progress && Number.isFinite(Number(r.progress.loaded))
             ? { loaded: Number(r.progress.loaded), total: Number(r.progress.total) || 0, updatedAt: Number(r.progress.updatedAt) || 0 }
             : null,
         attemptId: typeof r?.attemptId === 'string' ? r.attemptId : '',
+        telemetry: r?.telemetry && typeof r.telemetry === 'object' ? r.telemetry : null,
+        hookInstalled: r?.hookInstalled === true,
+        targetHost: typeof r?.targetHost === 'string' ? r.targetHost : '',
+        pageAlive: r?.pageAlive === true,
     };
 }
 

@@ -144,6 +144,8 @@ export interface IPage {
   getActivePage?(): string | undefined;
   /** Bind the page object to a specific page identity (targetId). */
   setActivePage?(page?: string): void;
+  /** Reconnect a direct CDP page to the same target identity without fuzzy reselection. */
+  reconnectSameTarget?(): Promise<boolean>;
   /** Send a raw CDP command via chrome.debugger passthrough. */
   cdp?(method: string, params?: Record<string, unknown>): Promise<unknown>;
   /** Accept or dismiss the currently open JavaScript alert/confirm/prompt dialog. */

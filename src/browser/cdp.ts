@@ -21,6 +21,7 @@ import { getAllElectronApps } from '../electron-apps.js';
 import { BasePage } from './base-page.js';
 
 export interface CDPTarget {
+  id?: string;
   type?: string;
   url?: string;
   title?: string;
@@ -52,21 +53,38 @@ export class CDPBridge implements IBrowserFactory {
   private _idCounter = 0;
   private _pending = new Map<number, { resolve: (val: unknown) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   private _eventListeners = new Map<string, Set<(params: unknown) => void>>();
+  private _lastEndpoint?: string;
+  private _lastConnectOptions?: Parameters<IBrowserFactory['connect']>[0];
+  private _selectedTargetId?: string;
+  private _forcedTargetId?: string;
 
   async connect(opts?: { timeout?: number; session?: string; cdpEndpoint?: string; contextId?: string; idleTimeout?: number; windowMode?: 'foreground' | 'background'; surface?: 'browser' | 'adapter'; siteSession?: 'ephemeral' | 'persistent' }): Promise<IPage> {
     if (this._ws) throw new Error('CDPBridge is already connected. Call close() before reconnecting.');
 
     const endpoint = opts?.cdpEndpoint ?? process.env.OPENCLI_CDP_ENDPOINT;
     if (!endpoint) throw new Error('CDP endpoint not provided (pass cdpEndpoint or set OPENCLI_CDP_ENDPOINT)');
+    const requiredTargetId = (this._forcedTargetId ?? process.env.OPENCLI_CDP_TARGET_ID)?.trim() || undefined;
+    this._forcedTargetId = undefined;
+    this._lastEndpoint = endpoint;
+    this._lastConnectOptions = opts;
 
     let wsUrl = endpoint;
     if (endpoint.startsWith('http')) {
       const targets = await fetchJsonDirect(`${endpoint.replace(/\/$/, '')}/json`) as CDPTarget[];
-      const target = selectCDPTarget(targets);
+      const target = selectCDPTarget(targets, requiredTargetId);
       if (!target || !target.webSocketDebuggerUrl) {
-        throw new Error('No inspectable targets found at CDP endpoint');
+        throw new Error(requiredTargetId
+          ? `CDP target ${requiredTargetId} was not found or is not inspectable`
+          : 'No inspectable targets found at CDP endpoint');
       }
+      this._selectedTargetId = target.id;
       wsUrl = target.webSocketDebuggerUrl;
+    } else {
+      const directTargetId = targetIdFromWebSocketUrl(endpoint);
+      if (requiredTargetId && directTargetId !== requiredTargetId) {
+        throw new Error(`Direct CDP target does not match OPENCLI_CDP_TARGET_ID ${requiredTargetId}`);
+      }
+      this._selectedTargetId = directTargetId;
     }
 
     return new Promise((resolve, reject) => {
@@ -98,6 +116,7 @@ export class CDPBridge implements IBrowserFactory {
       });
 
       ws.on('message', (data: RawData) => {
+        if (this._ws !== ws) return;
         try {
           const msg = JSON.parse(data.toString());
           if (msg.id && this._pending.has(msg.id)) {
@@ -123,7 +142,35 @@ export class CDPBridge implements IBrowserFactory {
           }
         }
       });
+
+      ws.on('close', () => {
+        if (this._ws !== ws) return;
+        this._ws = null;
+        for (const p of this._pending.values()) {
+          clearTimeout(p.timer);
+          p.reject(new Error('CDP connection closed'));
+        }
+        this._pending.clear();
+      });
     });
+  }
+
+  getSelectedTargetId(): string | undefined {
+    return this._selectedTargetId;
+  }
+
+  async reconnectSameTarget(): Promise<void> {
+    const endpoint = this._lastEndpoint;
+    const targetId = this._selectedTargetId;
+    if (!endpoint || !targetId) throw new Error('CDP target identity is unavailable for reconnect');
+    const opts = this._lastConnectOptions;
+    await this.close();
+    this._forcedTargetId = targetId;
+    await this.connect({ ...opts, cdpEndpoint: endpoint });
+    if (this._selectedTargetId !== targetId) {
+      await this.close();
+      throw new Error('CDP reconnect selected a different target');
+    }
   }
 
   async close(): Promise<void> {
@@ -195,6 +242,8 @@ class CDPPage extends BasePage {
     responsePreview?: string;
     responseBodyFullSize?: number;
     responseBodyTruncated?: boolean;
+    networkEvent?: 'request_started' | 'response_received' | 'loading_finished' | 'loading_failed';
+    failureKind?: NetworkFailureKind;
     timestamp: number;
   }> = [];
   private _pendingRequests = new Map<string, number>(); // requestId → index in _networkEntries
@@ -318,6 +367,7 @@ class CDPPage extends BasePage {
           const idx = this._networkEntries.push({
             url: p.request.url,
             method: p.request.method,
+            networkEvent: 'request_started',
             timestamp: Date.now(),
           }) - 1;
           this._pendingRequests.set(p.requestId, idx);
@@ -331,6 +381,7 @@ class CDPPage extends BasePage {
         if (idx !== undefined) {
           this._networkEntries[idx].responseStatus = p.response.status;
           this._networkEntries[idx].responseContentType = p.response.mimeType || '';
+          this._networkEntries[idx].networkEvent = 'response_received';
         }
       });
 
@@ -339,6 +390,7 @@ class CDPPage extends BasePage {
         const p = params as { requestId: string };
         const idx = this._pendingRequests.get(p.requestId);
         if (idx !== undefined) {
+          this._networkEntries[idx].networkEvent = 'loading_finished';
           const bodyFetch = this.bridge.send('Network.getResponseBody', { requestId: p.requestId }).then((result: unknown) => {
             const r = result as { body?: string; base64Encoded?: boolean } | undefined;
             if (typeof r?.body === 'string') {
@@ -363,6 +415,20 @@ class CDPPage extends BasePage {
         }
       });
 
+      this.bridge.on('Network.loadingFailed', (params: unknown) => {
+        const p = params as { requestId: string; errorText?: string; canceled?: boolean; blockedReason?: string };
+        const idx = this._pendingRequests.get(p.requestId);
+        if (idx !== undefined) {
+          this._networkEntries[idx].networkEvent = 'loading_failed';
+          this._networkEntries[idx].failureKind = classifyNetworkFailure(
+            p.errorText,
+            p.canceled === true,
+            p.blockedReason,
+          );
+          this._pendingRequests.delete(p.requestId);
+        }
+      });
+
       this._networkCapturing = true;
     }
     return true;
@@ -374,8 +440,35 @@ class CDPPage extends BasePage {
       await Promise.all([...this._pendingBodyFetches]);
     }
     const entries = [...this._networkEntries];
-    this._networkEntries = [];
+    const nextEntries: typeof this._networkEntries = [];
+    const remapped = new Map<string, number>();
+    for (const [requestId, index] of this._pendingRequests) {
+      const entry = this._networkEntries[index];
+      if (!entry) continue;
+      remapped.set(requestId, nextEntries.length);
+      nextEntries.push(entry);
+    }
+    this._networkEntries = nextEntries;
+    this._pendingRequests = remapped;
     return entries;
+  }
+
+  getActivePage(): string | undefined {
+    return this.bridge.getSelectedTargetId();
+  }
+
+  async reconnectSameTarget(): Promise<boolean> {
+    try {
+      await this.bridge.reconnectSameTarget();
+      this._pageEnabled = false;
+      this._networkCapturing = false;
+      this._networkEntries = [];
+      this._pendingRequests.clear();
+      this._pendingBodyFetches.clear();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async consoleMessages(level: string = 'all'): Promise<Array<{ type: string; text: string; timestamp: number }>> {
@@ -486,7 +579,14 @@ function matchesCookieDomain(cookieDomain: string, targetDomain: string): boolea
     || normalizedTargetDomain.endsWith(`.${normalizedCookieDomain}`);
 }
 
-function selectCDPTarget(targets: CDPTarget[]): CDPTarget | undefined {
+function selectCDPTarget(targets: CDPTarget[], preferredId?: string): CDPTarget | undefined {
+  const exactId = preferredId?.trim();
+  if (exactId) {
+    const exact = targets.find((target) => target.id === exactId);
+    if (!exact || exact.type?.toLowerCase() !== 'page' || !exact.webSocketDebuggerUrl) return undefined;
+    const requiredHost = process.env.OPENCLI_CDP_TARGET?.trim();
+    return !requiredHost || targetMatchesPreferredHost(exact, requiredHost) ? exact : undefined;
+  }
   const preferredPattern = compilePreferredPattern(process.env.OPENCLI_CDP_TARGET);
 
   const ranked = targets
@@ -498,6 +598,41 @@ function selectCDPTarget(targets: CDPTarget[]): CDPTarget | undefined {
     });
 
   return ranked[0]?.target;
+}
+
+function targetMatchesPreferredHost(target: CDPTarget, preferredHost: string): boolean {
+  const expected = preferredHost.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+  if (!expected || !/^[a-z0-9.-]+$/u.test(expected)) return false;
+  try {
+    const hostname = new URL(target.url ?? '').hostname.toLowerCase();
+    return hostname === expected || hostname.endsWith(`.${expected}`);
+  } catch {
+    return false;
+  }
+}
+
+type NetworkFailureKind = 'proxy' | 'tunnel' | 'dns' | 'tls' | 'timeout' | 'reset' | 'aborted' | 'other';
+
+function classifyNetworkFailure(errorText?: string, canceled = false, blockedReason?: string): NetworkFailureKind {
+  const text = `${errorText ?? ''} ${blockedReason ?? ''}`.toLowerCase();
+  if (/proxy/u.test(text)) return 'proxy';
+  if (/tunnel/u.test(text)) return 'tunnel';
+  if (/name_not_resolved|dns/u.test(text)) return 'dns';
+  if (/ssl|tls|cert/u.test(text)) return 'tls';
+  if (/timed?_out|timeout/u.test(text)) return 'timeout';
+  if (/connection_(?:reset|closed|aborted)|econnreset/u.test(text)) return 'reset';
+  if (canceled || /aborted|cancel/u.test(text)) return 'aborted';
+  return 'other';
+}
+
+function targetIdFromWebSocketUrl(value: string): string | undefined {
+  try {
+    const parts = new URL(value).pathname.split('/').filter(Boolean);
+    const marker = parts.lastIndexOf('page');
+    return marker >= 0 ? parts[marker + 1] : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function scoreCDPTarget(target: CDPTarget, preferredPattern?: RegExp): number {
@@ -554,6 +689,9 @@ function escapeRegExp(value: string): string {
 export const __test__ = {
   selectCDPTarget,
   scoreCDPTarget,
+  classifyNetworkFailure,
+  targetIdFromWebSocketUrl,
+  targetMatchesPreferredHost,
 };
 
 function fetchJsonDirect(url: string): Promise<unknown> {

@@ -101,6 +101,13 @@ describe('toEnvelope', () => {
     expect(envelope.error).not.toHaveProperty('help');
   });
 
+  it('preserves trusted structured details on a CliError envelope', () => {
+    const details = { tiktokUploadDiagnostics: { schemaVersion: 1, publicWriteStarted: false } };
+    const envelope = toEnvelope(new CliError('upload_network_failed', 'network failed', undefined, 1, details));
+
+    expect(envelope.error.details).toEqual(details);
+  });
+
   it('converts unknown Error to UNKNOWN envelope', () => {
     const envelope = toEnvelope(new Error('random failure'));
     expect(envelope).toEqual({

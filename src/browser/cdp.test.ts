@@ -36,7 +36,7 @@ vi.mock('ws', () => ({
   WebSocket: MockWebSocket,
 }));
 
-import { CDPBridge } from './cdp.js';
+import { CDPBridge, __test__ } from './cdp.js';
 
 describe('CDPBridge cookies', () => {
   beforeEach(() => {
@@ -95,5 +95,79 @@ describe('CDPBridge cookies', () => {
       ['Page.handleJavaScriptDialog', { accept: true, promptText: 'ok' }],
       ['Page.getLayoutMetrics', {}],
     ]);
+  });
+});
+
+describe('CDPBridge strict target selection', () => {
+  beforeEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const target = (overrides: Record<string, unknown> = {}) => ({
+    id: 'target-1',
+    type: 'page',
+    title: 'TikTok Studio',
+    url: 'https://www.tiktok.com/tiktokstudio/upload',
+    webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/page/target-1',
+    ...overrides,
+  });
+
+  it('selects only the requested page target whose URL host matches', () => {
+    vi.stubEnv('OPENCLI_CDP_TARGET', 'tiktok.com');
+
+    expect(__test__.selectCDPTarget([
+      target({ id: 'other' }),
+      target(),
+    ], 'target-1')).toMatchObject({ id: 'target-1' });
+  });
+
+  it('fails closed when the requested id is missing, not a page, or has the wrong host', () => {
+    vi.stubEnv('OPENCLI_CDP_TARGET', 'tiktok.com');
+
+    expect(__test__.selectCDPTarget([target()], 'missing')).toBeUndefined();
+    expect(__test__.selectCDPTarget([target({ type: 'service_worker' })], 'target-1')).toBeUndefined();
+    expect(__test__.selectCDPTarget([target({ url: 'https://not-tiktok.example/upload' })], 'target-1')).toBeUndefined();
+  });
+
+  it('classifies only bounded network failure categories', () => {
+    expect(__test__.classifyNetworkFailure('net::ERR_PROXY_CONNECTION_FAILED')).toBe('proxy');
+    expect(__test__.classifyNetworkFailure('net::ERR_TUNNEL_CONNECTION_FAILED')).toBe('tunnel');
+    expect(__test__.classifyNetworkFailure('net::ERR_NAME_NOT_RESOLVED')).toBe('dns');
+    expect(__test__.classifyNetworkFailure('net::ERR_CONNECTION_RESET')).toBe('reset');
+    expect(__test__.classifyNetworkFailure('net::ERR_ABORTED', true)).toBe('aborted');
+    expect(__test__.classifyNetworkFailure('unmapped browser failure')).toBe('other');
+  });
+
+  it('extracts page target ids without accepting browser sockets', () => {
+    expect(__test__.targetIdFromWebSocketUrl('ws://127.0.0.1/devtools/page/target-1')).toBe('target-1');
+    expect(__test__.targetIdFromWebSocketUrl('ws://127.0.0.1/devtools/browser/browser-1')).toBeUndefined();
+  });
+
+  it('reconnects using the selected target id and rejects identity drift', async () => {
+    const bridge = new CDPBridge();
+    const internal = bridge as unknown as {
+      _lastEndpoint: string;
+      _selectedTargetId: string;
+      _forcedTargetId?: string;
+      _lastConnectOptions?: Record<string, unknown>;
+    };
+    internal._lastEndpoint = 'http://127.0.0.1:9222';
+    internal._selectedTargetId = 'target-1';
+    internal._lastConnectOptions = { timeout: 10 };
+    vi.spyOn(bridge, 'close').mockResolvedValue();
+    const connect = vi.spyOn(bridge, 'connect').mockImplementation(async () => {
+      expect(internal._forcedTargetId).toBe('target-1');
+      internal._selectedTargetId = 'target-1';
+      return {} as never;
+    });
+
+    await expect(bridge.reconnectSameTarget()).resolves.toBeUndefined();
+    expect(connect).toHaveBeenCalledWith(expect.objectContaining({ cdpEndpoint: 'http://127.0.0.1:9222' }));
+
+    connect.mockImplementation(async () => {
+      internal._selectedTargetId = 'different-target';
+      return {} as never;
+    });
+    await expect(bridge.reconnectSameTarget()).rejects.toThrow(/different target/);
   });
 });

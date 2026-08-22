@@ -100,6 +100,113 @@ describe('tiktok api-publish: XHR upload progress hook', () => {
         second.uploadListener({ loaded: 10, total: 100, lengthComputable: true });
 
         expect(dom.window.__ttUploadProgress).toMatchObject({ loaded: 110 });
+        expect(dom.window.__ttUploadProgress).toMatchObject({ total: 200 });
+    });
+
+    it('records XHR error, abort, loadend and status without storing request data', () => {
+        const dom = new JSDOM('<!doctype html>', { url: 'https://www.tiktok.com/tiktokstudio/upload', runScripts: 'outside-only' });
+        class FakeXhr {
+            listeners = new Map();
+            status = 0;
+            upload = { addEventListener: () => {} };
+            addEventListener(name, fn) {
+                const handlers = this.listeners.get(name) || [];
+                handlers.push(fn);
+                this.listeners.set(name, handlers);
+            }
+            emit(name) { for (const fn of this.listeners.get(name) || []) fn.call(this); }
+            open(_method, url) { this.url = url; }
+            send() {}
+        }
+        dom.window.XMLHttpRequest = FakeXhr;
+        dom.window.eval(__test__.installVidHookScript());
+        dom.window.eval(__test__.resetUploadCaptureScript('event-attempt'));
+
+        const xhr = new dom.window.XMLHttpRequest();
+        xhr.open('POST', 'https://tos19-up-useast1a.tiktokcdn-us.com/upload/v1/tos-event');
+        xhr.send();
+        xhr.emit('error');
+        xhr.emit('abort');
+        xhr.emit('loadend');
+
+        expect(dom.window.__ttUploadTelemetry).toMatchObject({
+            attemptId: 'event-attempt',
+            activeRequests: 0,
+            completedRequests: 1,
+            xhr: {
+                lastEvent: 'loadend',
+                lastStatus: 0,
+                errorCount: 1,
+                abortCount: 1,
+                loadendCount: 1,
+            },
+        });
+        expect(dom.window.__ttUploadTelemetry).not.toHaveProperty('url');
+    });
+
+    it('marks the current attempt when the TOS finish response yields a video id', () => {
+        const dom = new JSDOM('<!doctype html>', { url: 'https://www.tiktok.com/tiktokstudio/upload', runScripts: 'outside-only' });
+        class FakeXhr {
+            listeners = new Map();
+            status = 200;
+            responseText = JSON.stringify({ data: { post_upload_resp: { results: [{ vid: 'sensitive-id' }] } } });
+            upload = { addEventListener: () => {} };
+            addEventListener(name, fn) {
+                const handlers = this.listeners.get(name) || [];
+                handlers.push(fn);
+                this.listeners.set(name, handlers);
+            }
+            emit(name) { for (const fn of this.listeners.get(name) || []) fn.call(this); }
+            open(_method, url) { this.url = url; }
+            send() {}
+        }
+        dom.window.XMLHttpRequest = FakeXhr;
+        dom.window.eval(__test__.installVidHookScript());
+        dom.window.eval(__test__.resetUploadCaptureScript('finish-attempt'));
+
+        const xhr = new dom.window.XMLHttpRequest();
+        xhr.open('POST', 'https://tos19-up-useast1a.tiktokcdn-us.com/upload/v1/tos-finish');
+        xhr.send();
+        xhr.emit('load');
+        xhr.emit('loadend');
+
+        expect(dom.window.__ttUploadTelemetry.tos).toMatchObject({
+            finishReceived: true,
+            videoIdReceived: true,
+        });
+        expect(dom.window.__ttUploadTelemetry.tos).not.toHaveProperty('videoId');
+    });
+
+    it('records a TOS finish even when the response does not contain a video id', () => {
+        const dom = new JSDOM('<!doctype html>', { url: 'https://www.tiktok.com/tiktokstudio/upload', runScripts: 'outside-only' });
+        class FakeXhr {
+            listeners = new Map();
+            status = 200;
+            responseText = JSON.stringify({ data: { post_upload_resp: { results: [] } } });
+            upload = { addEventListener: () => {} };
+            addEventListener(name, fn) {
+                const handlers = this.listeners.get(name) || [];
+                handlers.push(fn);
+                this.listeners.set(name, handlers);
+            }
+            emit(name) { for (const fn of this.listeners.get(name) || []) fn.call(this); }
+            open(_method, url) { this.url = url; }
+            send() {}
+        }
+        dom.window.XMLHttpRequest = FakeXhr;
+        dom.window.eval(__test__.installVidHookScript());
+        dom.window.eval(__test__.resetUploadCaptureScript('finish-without-id'));
+
+        const xhr = new dom.window.XMLHttpRequest();
+        xhr.open('POST', 'https://tos19-up-useast1a.tiktokcdn-us.com/upload/v1/tos-finish');
+        xhr.send();
+        xhr.emit('load');
+
+        expect(dom.window.__ttUploadTelemetry.tos).toMatchObject({
+            finishReceived: true,
+            videoIdReceived: false,
+        });
+        expect(dom.window.__ttUploadVid).toBeNull();
     });
 });
 
