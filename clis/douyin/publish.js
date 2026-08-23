@@ -19,7 +19,7 @@ import { getUploadAuthV5Credentials, applyVideoUploadInner, commitVideoUploadInn
 import { tosUpload } from './_shared/tos-upload.js';
 import { imagexUpload } from './_shared/imagex-upload.js';
 import { browserFetch } from './_shared/browser-fetch.js';
-import { requireObjectEvaluateResult } from './_shared/evaluate-result.js';
+import { requireObjectEvaluateResult, unwrapEvaluateResult } from './_shared/evaluate-result.js';
 import { generateCreationId } from './_shared/creation-id.js';
 import { validateTiming, toUnixSeconds } from './_shared/timing.js';
 import { parseTextExtra, extractHashtagNames } from './_shared/text-extra.js';
@@ -346,15 +346,18 @@ cli({
         // 实时读浏览器真实指纹拼设备参数,避免与浏览器时区不符被风控 403
         let fp;
         try {
-            fp = await page.evaluate(() => ({
+            fp = unwrapEvaluateResult(await page.evaluate(() => ({
                 timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
                 language: navigator.language,
                 width: screen.width,
                 height: screen.height,
                 platform: navigator.platform,
-            }));
+            })));
         }
         catch {
+            fp = { ...FALLBACK_DEVICE_PARAMS };
+        }
+        if (!fp || Array.isArray(fp) || typeof fp !== 'object') {
             fp = { ...FALLBACK_DEVICE_PARAMS };
         }
         const publishUrl = `https://creator.douyin.com/web/api/media/aweme/create_v2/?read_aid=2906&${buildDeviceParams(fp)}`;
