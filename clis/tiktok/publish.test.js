@@ -562,14 +562,21 @@ describe('tiktok publish — API path with DOM fallback', () => {
             });
             const networkPage = {
                 async evaluate(script) { return String(script).includes('__ttUploadProgress') ? snapshot : { ok: false }; },
-                async readNetworkCapture() { return [{ networkEvent: 'loading_failed', failureKind: 'proxy' }]; },
+                async readNetworkCapture() {
+                    return [{ networkEvent: 'loading_failed', failureKind: 'proxy', errorCode: 'ERR_PROXY_CONNECTION_FAILED' }];
+                },
                 async wait({ time }) { now += time * 1000; },
             };
             await expect(__test__.waitForPublishRoute(networkPage, {
                 mode: 'api', attemptId, deadlineAt: now + 10_000, pollMs: 1_000, reporter: networkReporter,
             })).rejects.toMatchObject({
                 code: 'upload_network_failed',
-                details: { tiktokUploadDiagnostics: { network: { failureKind: 'proxy' } } },
+                details: {
+                    tiktokUploadDiagnostics: {
+                        schemaVersion: 2,
+                        network: { failureKind: 'proxy', errorCode: 'ERR_PROXY_CONNECTION_FAILED' },
+                    },
+                },
             });
         } finally {
             vi.restoreAllMocks();
@@ -657,11 +664,13 @@ describe('tiktok publish — API path with DOM fallback', () => {
             reporter.update({
                 phase: 'sending',
                 browser: { targetHost: 'www.tiktok.com', endpoint: 'ws://127.0.0.1/devtools/page/secret' },
-                network: { failureKind: 'proxy', rawError: 'proxy-password' },
+                network: { failureKind: 'proxy', errorCode: 'ERR_PROXY_CONNECTION_FAILED', rawError: 'proxy-password' },
                 tos: { videoIdReceived: false, videoId: 'sensitive-video-id' },
             }, true);
             const output = write.mock.calls.map(([chunk]) => String(chunk)).join('');
             expect(output).toContain('OPENCLI_DIAGNOSTIC ');
+            expect(output).toContain('"schemaVersion":2');
+            expect(output).toContain('ERR_PROXY_CONNECTION_FAILED');
             expect(output).toContain('www.tiktok.com');
             expect(output).not.toMatch(/endpoint|rawError|videoId"|sensitive-video-id|proxy-password|ws:\/\/|127\.0\.0\.1/);
         } finally {

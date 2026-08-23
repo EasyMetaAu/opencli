@@ -244,6 +244,7 @@ class CDPPage extends BasePage {
     responseBodyTruncated?: boolean;
     networkEvent?: 'request_started' | 'response_received' | 'loading_finished' | 'loading_failed';
     failureKind?: NetworkFailureKind;
+    errorCode?: NetworkErrorCode;
     timestamp: number;
   }> = [];
   private _pendingRequests = new Map<string, number>(); // requestId → index in _networkEntries
@@ -420,11 +421,13 @@ class CDPPage extends BasePage {
         const idx = this._pendingRequests.get(p.requestId);
         if (idx !== undefined) {
           this._networkEntries[idx].networkEvent = 'loading_failed';
-          this._networkEntries[idx].failureKind = classifyNetworkFailure(
+          const failure = classifyNetworkError(
             p.errorText,
             p.canceled === true,
             p.blockedReason,
           );
+          this._networkEntries[idx].failureKind = failure.failureKind;
+          this._networkEntries[idx].errorCode = failure.errorCode;
           this._pendingRequests.delete(p.requestId);
         }
       });
@@ -613,16 +616,55 @@ function targetMatchesPreferredHost(target: CDPTarget, preferredHost: string): b
 
 type NetworkFailureKind = 'proxy' | 'tunnel' | 'dns' | 'tls' | 'timeout' | 'reset' | 'aborted' | 'other';
 
-function classifyNetworkFailure(errorText?: string, canceled = false, blockedReason?: string): NetworkFailureKind {
+const NETWORK_ERROR_CODES = [
+  'ERR_PROXY_CONNECTION_FAILED',
+  'ERR_TUNNEL_CONNECTION_FAILED',
+  'ERR_NAME_NOT_RESOLVED',
+  'ERR_DNS_TIMED_OUT',
+  'ERR_TIMED_OUT',
+  'ERR_CONNECTION_TIMED_OUT',
+  'ERR_CONNECTION_RESET',
+  'ERR_CONNECTION_CLOSED',
+  'ERR_CONNECTION_ABORTED',
+  'ERR_CONNECTION_REFUSED',
+  'ERR_CONNECTION_FAILED',
+  'ERR_ADDRESS_UNREACHABLE',
+  'ERR_NETWORK_CHANGED',
+  'ERR_INTERNET_DISCONNECTED',
+  'ERR_SOCKS_CONNECTION_FAILED',
+  'ERR_SSL_PROTOCOL_ERROR',
+  'ERR_HTTP2_PROTOCOL_ERROR',
+  'ERR_FAILED',
+  'ERR_ABORTED',
+  'ERR_OTHER',
+] as const;
+
+type NetworkErrorCode = typeof NETWORK_ERROR_CODES[number];
+const NETWORK_ERROR_CODE_SET = new Set<string>(NETWORK_ERROR_CODES);
+
+function classifyNetworkError(
+  errorText?: string,
+  canceled = false,
+  blockedReason?: string,
+): { failureKind: NetworkFailureKind; errorCode: NetworkErrorCode } {
   const text = `${errorText ?? ''} ${blockedReason ?? ''}`.toLowerCase();
-  if (/proxy/u.test(text)) return 'proxy';
-  if (/tunnel/u.test(text)) return 'tunnel';
-  if (/name_not_resolved|dns/u.test(text)) return 'dns';
-  if (/ssl|tls|cert/u.test(text)) return 'tls';
-  if (/timed?_out|timeout/u.test(text)) return 'timeout';
-  if (/connection_(?:reset|closed|aborted)|econnreset/u.test(text)) return 'reset';
-  if (canceled || /aborted|cancel/u.test(text)) return 'aborted';
-  return 'other';
+  const token = `${errorText ?? ''} ${blockedReason ?? ''}`.toUpperCase().match(/\bERR_[A-Z0-9_]+\b/u)?.[0];
+  const errorCode = token && NETWORK_ERROR_CODE_SET.has(token)
+    ? token as NetworkErrorCode
+    : canceled ? 'ERR_ABORTED' : 'ERR_OTHER';
+  let failureKind: NetworkFailureKind = 'other';
+  if (/proxy/u.test(text) || errorCode === 'ERR_SOCKS_CONNECTION_FAILED') failureKind = 'proxy';
+  else if (/tunnel/u.test(text)) failureKind = 'tunnel';
+  else if (/name_not_resolved|dns/u.test(text)) failureKind = 'dns';
+  else if (/ssl|tls|cert/u.test(text)) failureKind = 'tls';
+  else if (/timed?_out|timeout/u.test(text)) failureKind = 'timeout';
+  else if (/connection_(?:reset|closed|aborted)|econnreset/u.test(text)) failureKind = 'reset';
+  else if (canceled || /aborted|cancel/u.test(text)) failureKind = 'aborted';
+  return { failureKind, errorCode };
+}
+
+function classifyNetworkFailure(errorText?: string, canceled = false, blockedReason?: string): NetworkFailureKind {
+  return classifyNetworkError(errorText, canceled, blockedReason).failureKind;
 }
 
 function targetIdFromWebSocketUrl(value: string): string | undefined {
@@ -689,6 +731,7 @@ function escapeRegExp(value: string): string {
 export const __test__ = {
   selectCDPTarget,
   scoreCDPTarget,
+  classifyNetworkError,
   classifyNetworkFailure,
   targetIdFromWebSocketUrl,
   targetMatchesPreferredHost,

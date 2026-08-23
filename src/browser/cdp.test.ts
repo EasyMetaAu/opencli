@@ -138,6 +138,21 @@ describe('CDPBridge strict target selection', () => {
     expect(__test__.classifyNetworkFailure('unmapped browser failure')).toBe('other');
   });
 
+  it('emits only allowlisted stable network error codes', () => {
+    expect(__test__.classifyNetworkError('net::ERR_CONNECTION_RESET')).toEqual({
+      failureKind: 'reset',
+      errorCode: 'ERR_CONNECTION_RESET',
+    });
+    expect(__test__.classifyNetworkError('proxy-password leaked in raw browser text')).toEqual({
+      failureKind: 'proxy',
+      errorCode: 'ERR_OTHER',
+    });
+    expect(__test__.classifyNetworkError(undefined, true)).toEqual({
+      failureKind: 'aborted',
+      errorCode: 'ERR_ABORTED',
+    });
+  });
+
   it('extracts page target ids without accepting browser sockets', () => {
     expect(__test__.targetIdFromWebSocketUrl('ws://127.0.0.1/devtools/page/target-1')).toBe('target-1');
     expect(__test__.targetIdFromWebSocketUrl('ws://127.0.0.1/devtools/browser/browser-1')).toBeUndefined();

@@ -240,12 +240,35 @@ function cloneDiagnostic(value) {
     return JSON.parse(JSON.stringify(value));
 }
 
+const NETWORK_ERROR_CODES = new Set([
+    'ERR_PROXY_CONNECTION_FAILED',
+    'ERR_TUNNEL_CONNECTION_FAILED',
+    'ERR_NAME_NOT_RESOLVED',
+    'ERR_DNS_TIMED_OUT',
+    'ERR_TIMED_OUT',
+    'ERR_CONNECTION_TIMED_OUT',
+    'ERR_CONNECTION_RESET',
+    'ERR_CONNECTION_CLOSED',
+    'ERR_CONNECTION_ABORTED',
+    'ERR_CONNECTION_REFUSED',
+    'ERR_CONNECTION_FAILED',
+    'ERR_ADDRESS_UNREACHABLE',
+    'ERR_NETWORK_CHANGED',
+    'ERR_INTERNET_DISCONNECTED',
+    'ERR_SOCKS_CONNECTION_FAILED',
+    'ERR_SSL_PROTOCOL_ERROR',
+    'ERR_HTTP2_PROTOCOL_ERROR',
+    'ERR_FAILED',
+    'ERR_ABORTED',
+    'ERR_OTHER',
+]);
+
 function createUploadDiagnosticReporter({ attemptId, expectedFileBytes, deadlineAt, stallMs, hook }) {
     let frameCount = 0;
     let lastEmittedAt = 0;
     let lastPhase = '';
     const diagnostics = {
-        schemaVersion: 1,
+        schemaVersion: 2,
         phase: 'preparing',
         attemptId,
         publicWriteStarted: false,
@@ -283,6 +306,7 @@ function createUploadDiagnosticReporter({ attemptId, expectedFileBytes, deadline
             lastEvent: null,
             lastHttpStatus: null,
             failureKind: null,
+            errorCode: null,
         },
         tos: {
             finishReceived: false,
@@ -312,7 +336,7 @@ function createUploadDiagnosticReporter({ attemptId, expectedFileBytes, deadline
         hook: ['installed', 'attemptMatch', 'installedAt'],
         upload: ['transport', 'expectedFileBytes', 'loaded', 'total', 'firstProgressAt', 'lastProgressAt', 'maxProgressGapMs', 'activeRequests', 'completedRequests', 'bytesPossiblyCompleteAt'],
         xhr: ['lastEvent', 'lastStatus', 'errorCount', 'abortCount', 'loadendCount'],
-        network: ['lastEvent', 'lastHttpStatus', 'failureKind'],
+        network: ['lastEvent', 'lastHttpStatus', 'failureKind', 'errorCode'],
         tos: ['finishReceived', 'finishReceivedAt', 'videoIdReceived'],
     };
 
@@ -402,11 +426,15 @@ async function updateNetworkDiagnostics(page, reporter) {
         const lastEvent = ['request_started', 'response_received', 'loading_finished', 'loading_failed'].includes(raw.networkEvent)
             ? raw.networkEvent
             : null;
+        const errorCode = typeof raw.errorCode === 'string' && NETWORK_ERROR_CODES.has(raw.errorCode)
+            ? raw.errorCode
+            : lastEvent === 'loading_failed' ? 'ERR_OTHER' : null;
         reporter.update({
             network: {
                 ...(lastEvent ? { lastEvent } : {}),
                 ...(Number.isInteger(status) && status >= 100 && status <= 599 ? { lastHttpStatus: status } : {}),
                 ...(failureKind ? { failureKind } : {}),
+                ...(errorCode ? { errorCode } : {}),
             },
         });
     }
