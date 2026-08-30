@@ -96,6 +96,54 @@ describe('CDPBridge cookies', () => {
       ['Page.getLayoutMetrics', {}],
     ]);
   });
+
+  it('reports safe Runtime.evaluate coordinates without echoing the expression', async () => {
+    vi.stubEnv('OPENCLI_CDP_ENDPOINT', 'ws://127.0.0.1:9222/devtools/page/1');
+
+    const bridge = new CDPBridge();
+    vi.spyOn(bridge, 'send').mockResolvedValue({
+      exceptionDetails: {
+        lineNumber: 4,
+        columnNumber: 9,
+        exception: { description: "SyntaxError: Unexpected token '??'" },
+      },
+    });
+
+    const page = await bridge.connect();
+    const secretExpression = 'privateTitle ?? privateDescription';
+    const error = await page.evaluate(secretExpression).catch((caught) => caught as Error);
+
+    expect(error.message).toBe("Evaluate error (line=5 column=10): SyntaxError: Unexpected token '??'");
+    expect(error.message).not.toContain(secretExpression);
+  });
+
+  it('uses the view capture path for an explicit screenshot viewport', async () => {
+    vi.stubEnv('OPENCLI_CDP_ENDPOINT', 'ws://127.0.0.1:9222/devtools/page/1');
+
+    const bridge = new CDPBridge();
+    const send = vi.spyOn(bridge, 'send').mockResolvedValue({ data: 'png' });
+    const page = await bridge.connect();
+    send.mockClear();
+
+    await page.screenshot({ width: 1280, height: 720 });
+
+    expect(send.mock.calls).toEqual([
+      ['Emulation.setDeviceMetricsOverride', {
+        mobile: false,
+        width: 1280,
+        height: 720,
+        deviceScaleFactor: 1,
+      }],
+      ['Page.captureScreenshot', {
+        format: 'png',
+        quality: undefined,
+        fromSurface: false,
+        optimizeForSpeed: true,
+        captureBeyondViewport: false,
+      }],
+      ['Emulation.clearDeviceMetricsOverride'],
+    ]);
+  });
 });
 
 describe('CDPBridge strict target selection', () => {

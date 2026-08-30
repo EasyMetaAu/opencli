@@ -45,6 +45,8 @@ const _userClisDir = `${os.homedir()}/.opencli/clis/`;
 
 type TraceMode = 'off' | 'on' | 'retain-on-failure';
 
+const TRACE_SCREENSHOT_TIMEOUT_MS = 10_000;
+
 function normalizeTraceMode(raw: unknown): TraceMode {
   if (raw === undefined || raw === null || raw === '' || raw === 'off') return 'off';
   if (raw === 'on' || raw === 'retain-on-failure') return raw;
@@ -494,12 +496,33 @@ export async function executeCommand(
 
 async function collectObservationEvidence(session: ObservationSession, page: IPage): Promise<void> {
   const target = page.getActivePage?.() ?? session.scope.target;
-  const [url, snapshot, networkEntries, consoleMessages, screenshot] = await Promise.all([
+  let screenshotTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const screenshot = await Promise.race([
+      page.screenshot({ format: 'png', width: 1280, height: 720 }),
+      new Promise<never>((_, reject) => {
+        screenshotTimer = setTimeout(
+          () => reject(new Error('Trace screenshot timed out')),
+          TRACE_SCREENSHOT_TIMEOUT_MS,
+        );
+      }),
+    ]);
+    if (typeof screenshot === 'string' && screenshot) {
+      session.record({ stream: 'screenshot', format: 'png', data: screenshot, label: 'final' });
+    } else {
+      session.record({ stream: 'error', code: 'trace_screenshot_capture_failed', message: 'Final screenshot capture returned no image data' });
+    }
+  } catch {
+    session.record({ stream: 'error', code: 'trace_screenshot_capture_failed', message: 'Final screenshot capture failed' });
+  } finally {
+    if (screenshotTimer) clearTimeout(screenshotTimer);
+  }
+
+  const [url, snapshot, networkEntries, consoleMessages] = await Promise.all([
     page.getCurrentUrl?.().catch(() => null) ?? Promise.resolve(null),
     page.snapshot().catch(() => undefined),
     page.readNetworkCapture?.().catch(() => []) ?? Promise.resolve([]),
     page.consoleMessages('all').catch(() => []),
-    page.screenshot({ format: 'png' }).catch(() => undefined),
   ]);
 
   if (snapshot !== undefined || url !== undefined) {
@@ -533,9 +556,6 @@ async function collectObservationEvidence(session: ObservationSession, page: IPa
     } else {
       session.record({ stream: 'console', level: 'log', text: String(message) });
     }
-  }
-  if (typeof screenshot === 'string' && screenshot) {
-    session.record({ stream: 'screenshot', format: 'png', data: screenshot, label: 'final' });
   }
 }
 

@@ -17,6 +17,20 @@ export const PUBLISH_ERROR_CODES = {
     outcomeUnknown: 'publish_outcome_unknown',
 };
 
+// Stable, low-cardinality diagnostics for downstream automation. Keep this
+// separate from the human message: adapter messages may contain page copy.
+export function publishFailureDetails(phase, reasonCode, publicWriteStarted = false, observations) {
+    return {
+        publishFailureDiagnostics: {
+            schemaVersion: 1,
+            phase,
+            reasonCode,
+            publicWriteStarted,
+            ...(observations ? { observations } : {}),
+        },
+    };
+}
+
 export function publishFailure(code, message, hint, details) {
     return new CliError(code, message, hint, undefined, details);
 }
@@ -159,7 +173,7 @@ export function unknownResult(platform, message, extra = {}) {
     }];
 }
 
-export function classifyPlatformFailure(platform, domain, result, fallbackMessage) {
+export function classifyPlatformFailure(platform, domain, result, fallbackMessage, details) {
     if (result?.error === 'auth') {
         throw new AuthRequiredError(domain, result.message || `${platform} publish requires login`);
     }
@@ -167,16 +181,16 @@ export function classifyPlatformFailure(platform, domain, result, fallbackMessag
         throw new ArgumentError(result.message || `${platform} publish validation failed`);
     }
     if (result?.error === 'upload') {
-        throwPublishFailure(PUBLISH_ERROR_CODES.uploadFailed, result.message || `${platform} video upload failed`);
+        throwPublishFailure(PUBLISH_ERROR_CODES.uploadFailed, result.message || `${platform} video upload failed`, undefined, details);
     }
     if (result?.error === 'browser') {
-        throwPublishFailure(PUBLISH_ERROR_CODES.browserUnsupported, result.message || `${platform} publish requires browser capability that is not available`);
+        throwPublishFailure(PUBLISH_ERROR_CODES.browserUnsupported, result.message || `${platform} publish requires browser capability that is not available`, undefined, details);
     }
     if (result?.error === 'platform') {
-        throwPublishFailure(PUBLISH_ERROR_CODES.platformError, result.message || fallbackMessage || `${platform} publish failed`);
+        throwPublishFailure(PUBLISH_ERROR_CODES.platformError, result.message || fallbackMessage || `${platform} publish failed`, undefined, details);
     }
     if (result?.error) {
-        throwPublishFailure(PUBLISH_ERROR_CODES.platformError, result.message || fallbackMessage || `${platform} publish failed`);
+        throwPublishFailure(PUBLISH_ERROR_CODES.platformError, result.message || fallbackMessage || `${platform} publish failed`, undefined, details);
     }
 }
 
@@ -228,7 +242,8 @@ function setNativeText(el, text) {
   el.focus();
   if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
     const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+    const setter = descriptor && descriptor.set;
     if (setter) setter.call(el, text);
     else el.value = text;
   } else {

@@ -64,6 +64,7 @@ const PUBLISH_RESULT_POLL_MS = 1_000;
 const PUBLISH_RESULT_WAIT_MS = 30_000;
 const VIDEO_UPLOAD_FAILURE_RE = /上传失败|转码失败|处理失败|视频格式不支持|上传出错|视频(?:时长)?(?:过长|过短)|视频时长(?:超出|超过|不足|不符合)(?:要求|限制)?/;
 const PUBLISH_FAILURE_RE = /发布失败|保存失败|暂存失败|提交失败|操作失败|发布出错/;
+const SECURITY_VERIFICATION_RE = /Scan to verify|QR code expires|REDNote APP|扫码验证|安全验证/i;
 const PUBLISH_SUCCESS_RE = /发布成功|发布完成/;
 const DRAFT_SUCCESS_RE = /草稿已保存|暂存成功|保存草稿成功|保存成功/;
 
@@ -104,6 +105,16 @@ function classifyVideoPublishState({ url = '', text = '', isDraft = false } = {}
     }
     if (parsedUrl && /login|signin|passport/i.test(parsedUrl.pathname + parsedUrl.search)) {
         return { error: 'auth', message: 'Xiaohongshu login expired while submitting the video note' };
+    }
+    // Account-security QR challenges can render beside the generic failure
+    // toast. The challenge takes precedence: a note POST already happened and
+    // the retained tab may continue after the user scans it.
+    if (SECURITY_VERIFICATION_RE.test(normalizedText)) {
+        return {
+            pending: true,
+            verificationRequired: true,
+            message: 'Xiaohongshu requires REDNote APP account-security QR verification',
+        };
     }
     if (PUBLISH_FAILURE_RE.test(normalizedText)) {
         return { error: 'platform', message: normalizedText.slice(0, 500) };
@@ -303,6 +314,11 @@ async function waitForVideoPublishResult(page, { isDraft, maxWaitMs = PUBLISH_RE
         '发布出错',
         '上传成功',
         '发布中',
+        'Scan to verify',
+        'QR code expires',
+        'REDNote APP',
+        '扫码验证',
+        '安全验证',
     ];
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -325,6 +341,15 @@ async function waitForVideoPublishResult(page, { isDraft, maxWaitMs = PUBLISH_RE
             text: typeof statusText === 'string' ? statusText : '',
             isDraft,
         });
+        if (lastState.verificationRequired) {
+            await page.screenshot({ path: '/tmp/xhs_publish_video_verification.png' });
+            return {
+                unknown: true,
+                message: '发布已触发小红书账号安全验证。请在保留的浏览器页使用已登录的 REDNote APP 扫码；'
+                    + '扫码后先到笔记管理对账，禁止直接重发。'
+                    + ' QR screenshot: /tmp/xhs_publish_video_verification.png',
+            };
+        }
         classifyPlatformFailure(PLATFORM, DOMAIN, lastState, 'xiaohongshu video publish failed');
         if (lastState.ok) return lastState;
         if (attempt < maxAttempts - 1) {
@@ -466,6 +491,7 @@ export const publishVideoCommand = cli({
         const publishResult = await waitForVideoPublishResult(page, { isDraft });
         if (publishResult.unknown) return unknownResult(PLATFORM, publishResult.message);
 
+        page.allowWindowClose?.();
         const detailParts = [
             addedTopics.length ? `话题: ${addedTopics.join(' ')}` : '',
             publishResult.message || publishResult.url || '',

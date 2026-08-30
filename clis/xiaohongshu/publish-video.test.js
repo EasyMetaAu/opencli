@@ -132,6 +132,7 @@ describe('xiaohongshu publish-video', () => {
                 document,
                 (callback) => callback(),
             )),
+            protectWindowFromClose: vi.fn(),
         };
 
         const result = await invokePublishAction(page, { isDraft: false, labels: ['发布', '发布笔记'] });
@@ -140,9 +141,43 @@ describe('xiaohongshu publish-video', () => {
         expect(focus).toHaveBeenCalledOnce();
         expect(click).toHaveBeenCalledOnce();
         expect(method).not.toHaveBeenCalled();
+        expect(page.protectWindowFromClose).toHaveBeenCalledOnce();
     });
 
-    it('uses a native coordinate click for the current shadow publish button', async () => {
+    it('waits for the shadow publish button to become enabled before clicking it', async () => {
+        const button = {
+            innerText: '发布',
+            offsetParent: {},
+            disabled: true,
+            getAttribute: vi.fn().mockReturnValue('false'),
+            getBoundingClientRect: () => ({ width: 120, height: 40 }),
+            focus: vi.fn(),
+            click: vi.fn(),
+        };
+        const method = vi.fn();
+        const host = {
+            offsetParent: {},
+            getBoundingClientRect: () => ({ width: 900, height: 90 }),
+            _sr: { querySelectorAll: () => [button] },
+            _onPublish: method,
+        };
+        const document = { querySelectorAll: (selector) => selector === 'xhs-publish-btn' ? [host] : [] };
+        const page = {
+            evaluate: vi.fn((code) => Function('document', `return (${code})`)(document)),
+            wait: vi.fn().mockImplementation(async () => {
+                button.disabled = false;
+            }),
+        };
+
+        const result = await invokePublishAction(page, { isDraft: false, labels: ['发布', '发布笔记'] });
+
+        expect(page.wait).toHaveBeenCalledOnce();
+        expect(page.evaluate).toHaveBeenCalledTimes(2);
+        expect(result).toMatchObject({ ok: true, via: 'shadow-click', text: '发布' });
+        expect(method).not.toHaveBeenCalled();
+    });
+
+    it('uses the shadow button click even when native coordinate clicks are available', async () => {
         const button = {
             innerText: '发布',
             offsetParent: {},
@@ -169,9 +204,9 @@ describe('xiaohongshu publish-video', () => {
 
         const result = await invokePublishAction(page, { isDraft: false, labels: ['发布', '发布笔记'] });
 
-        expect(nativeClick).toHaveBeenCalledWith(70, 40);
-        expect(button.click).not.toHaveBeenCalled();
-        expect(result).toMatchObject({ ok: true, via: 'shadow-native-click', text: '发布' });
+        expect(nativeClick).not.toHaveBeenCalled();
+        expect(button.click).toHaveBeenCalledOnce();
+        expect(result).toMatchObject({ ok: true, via: 'shadow-click', text: '发布' });
     });
 
     it('registers with the video positional first and the shared publish columns', () => {
@@ -202,6 +237,15 @@ describe('xiaohongshu publish-video', () => {
             .toMatchObject({ pending: true });
         expect(__test__.classifyVideoPublishState({ url, text: '上传成功\n发布成功', isDraft: false }))
             .toMatchObject({ ok: true });
+    });
+
+    it('keeps an account-security QR challenge pending even beside a failure toast', () => {
+        const url = 'https://creator.xiaohongshu.com/publish/publish?target=video';
+        expect(__test__.classifyVideoPublishState({
+            url,
+            text: 'Scan to verify\nQR code expires in 1 minutes\n发布失败，请稍后重试（Error）',
+            isDraft: false,
+        })).toMatchObject({ pending: true, verificationRequired: true });
     });
 
     it('accepts only known result routes after submit', () => {

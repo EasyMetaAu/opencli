@@ -730,7 +730,12 @@ describe('executeCommand — non-browser timeout', () => {
       const traceDir = path.join(tracesRoot, traceId);
       expect(fs.existsSync(path.join(traceDir, 'trace.jsonl'))).toBe(true);
       expect(fs.existsSync(path.join(traceDir, 'receipt.json'))).toBe(true);
+      expect(mockPage.screenshot).toHaveBeenCalledWith({ format: 'png', width: 1280, height: 720 });
+      expect(fs.readFileSync(path.join(traceDir, 'screenshots', '0001.png'), 'utf-8')).toBe('png');
       const trace = fs.readFileSync(path.join(traceDir, 'trace.jsonl'), 'utf-8');
+      expect(trace).toContain('"stream":"screenshot"');
+      expect(trace).toContain('"label":"final"');
+      expect(trace).toContain('"path":"screenshots/0001.png"');
       expect(trace).toContain('token=[REDACTED]');
       expect(trace).toContain('"authorization":"[REDACTED]"');
       expect(trace).not.toContain('password=secret');

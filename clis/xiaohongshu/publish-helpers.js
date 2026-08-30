@@ -23,8 +23,8 @@ export function unwrapBrowserResult(value) {
 /**
  * XHS creator center wraps the publish/save button in an `<xhs-publish-btn>`
  * web component backed by a CLOSED shadow root. Host-level `.click()` does
- * not dispatch into the internal handler. Invoke these instance methods on
- * the host element to trigger publish / save-draft directly (#1606).
+ * not dispatch into the internal handler. These instance methods remain the
+ * fallback when the retained shadow-root button is unavailable (#1606).
  */
 export const PUBLISH_METHOD_NAMES = ['_onPublish', 'onPublish', '_onSubmit', '_handlePublish'];
 export const DRAFT_METHOD_NAMES = ['_onSave', '_onSaveDraft', '_onDraft'];
@@ -444,63 +444,59 @@ export async function waitForEditForm(page, maxWaitMs = 10_000) {
 /**
  * Trigger publish / save-draft on the creator-center editor.
  *
- * Path 1: click the real button inside `<xhs-publish-btn>`'s retained `_sr`
- * shadow-root reference. Focusing the button first commits editor state before
- * submission.
+ * Path 1: focus and click the real button inside `<xhs-publish-btn>`'s retained
+ * `_sr` shadow-root reference. This follows the component's button event path;
+ * calling the host method directly bypasses it.
  * Path 2: invoke the web-component instance methods for older page variants.
  * Path 3: legacy text-match click on visible <button>/[role=button].
  *
  * Returns the raw invoke result { ok, via, ... } — callers layer their own
  * draft fallbacks / error reporting on top.
  */
-export async function invokePublishAction(page, { isDraft, labels }) {
-    const invokeResult = await page.evaluate(`
-      (async cfg => {
-        const { isDraftMode, publishNames, draftNames, labels, preferNativeClick } = cfg;
+export async function invokePublishAction(page, { isDraft, labels }, maxWaitMs = 60_000) {
+    const deadline = Date.now() + maxWaitMs;
+    let invokeResult;
+    do {
+        invokeResult = await page.evaluate(`
+      (cfg => {
+        const { isDraftMode, publishNames, draftNames, labels } = cfg;
         const isVisible = (el) => {
           if (!el || el.offsetParent === null) return false;
           const rect = el.getBoundingClientRect();
           return rect.width > 0 && rect.height > 0;
         };
-        // Current XHS keeps its closed shadow root on the _sr field. Click the actual
-        // inner button so focus/blur and the component's disabled guard match a
-        // real user action; calling _onPublish() directly skips both.
+        const wanted = isDraftMode ? draftNames : publishNames;
+        let lastMethodError = null;
+        // Current XHS keeps its closed shadow root on the _sr field. Focus the
+        // actual button to commit editor state, then click that button rather
+        // than bypassing its event path through the host method.
         const hosts = Array.from(document.querySelectorAll('xhs-publish-btn')).filter(isVisible);
+        let visibleMatchingButtons = 0;
         for (const host of hosts) {
           const root = host._sr;
           if (!root || typeof root.querySelectorAll !== 'function') continue;
           for (const btn of root.querySelectorAll('button')) {
             const text = (btn.innerText || btn.textContent || '').trim();
-            if (
-              labels.some(l => text === l || text.includes(l)) &&
-              isVisible(btn) &&
-              !btn.disabled &&
-              btn.getAttribute('aria-disabled') !== 'true'
-            ) {
+            if (!labels.some(l => text === l || text.includes(l)) || !isVisible(btn)) continue;
+            visibleMatchingButtons += 1;
+            if (!btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
               btn.focus();
-              await new Promise(resolve => requestAnimationFrame(() => resolve()));
-              if (preferNativeClick) {
-                const rect = btn.getBoundingClientRect();
-                return {
-                  ok: true,
-                  via: 'shadow-target',
-                  text,
-                  x: rect.left + rect.width / 2,
-                  y: rect.top + rect.height / 2,
-                };
-              }
               btn.click();
               return { ok: true, via: 'shadow-click', text };
             }
           }
         }
+        // The video form renders before server-side transcode finishes. During
+        // that gap the shadow button is visible but disabled, and invoking the
+        // host method is a silent no-op. Let the caller poll until it is ready.
+        if (visibleMatchingButtons > 0) {
+          return { ok: false, via: 'shadow-not-ready', hosts: hosts.length };
+        }
 
         // Older variants may not retain the closed shadow root. Fall back to
         // their public-ish instance methods used by the previous adapter.
-        const wanted = isDraftMode ? draftNames : publishNames;
         // Try every host + every candidate; do NOT bail on the first throw
         // (multiple hosts can exist, and a later name may succeed).
-        let lastMethodError = null;
         for (const host of hosts) {
           for (const name of wanted) {
             if (typeof host[name] !== 'function') continue;
@@ -531,18 +527,13 @@ export async function invokePublishAction(page, { isDraft, labels }) {
         publishNames: PUBLISH_METHOD_NAMES,
         draftNames: DRAFT_METHOD_NAMES,
         labels,
-        preferNativeClick: typeof page.nativeClick === 'function',
     })})
     `);
-
-    if (invokeResult?.via === 'shadow-target') {
-        try {
-            await page.nativeClick(invokeResult.x, invokeResult.y);
-            return { ok: true, via: 'shadow-native-click', text: invokeResult.text };
+        if (invokeResult?.ok || invokeResult?.via !== 'shadow-not-ready' || Date.now() >= deadline) {
+            if (invokeResult?.ok) await page.protectWindowFromClose?.();
+            return invokeResult;
         }
-        catch (error) {
-            throw new CommandExecutionError(`Could not click the real Xiaohongshu publish button: ${error && error.message || error}`);
-        }
-    }
+        await page.wait({ time: 0.5 });
+    } while (Date.now() < deadline);
     return invokeResult;
 }

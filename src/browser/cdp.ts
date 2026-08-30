@@ -33,6 +33,9 @@ interface RuntimeEvaluateResult {
     value?: unknown;
   };
   exceptionDetails?: {
+    text?: string;
+    lineNumber?: number;
+    columnNumber?: number;
     exception?: {
       description?: string;
     };
@@ -281,7 +284,12 @@ class CDPPage extends BasePage {
       awaitPromise: true,
     }) as RuntimeEvaluateResult;
     if (result.exceptionDetails) {
-      throw new Error('Evaluate error: ' + (result.exceptionDetails.exception?.description || 'Unknown exception'));
+      const line = result.exceptionDetails.lineNumber;
+      const column = result.exceptionDetails.columnNumber;
+      const location = Number.isInteger(line) && Number.isInteger(column)
+        ? ` (line=${Number(line) + 1} column=${Number(column) + 1})`
+        : '';
+      throw new Error(`Evaluate error${location}: ${result.exceptionDetails.exception?.description || result.exceptionDetails.text || 'Unknown exception'}`);
     }
     return result.result?.value;
   }
@@ -336,6 +344,11 @@ class CDPPage extends BasePage {
       const result = await this.bridge.send('Page.captureScreenshot', {
         format: options.format ?? 'png',
         quality: options.format === 'jpeg' ? (options.quality ?? 80) : undefined,
+        // Explicit viewport captures use Chrome's view path. This avoids
+        // waiting on a stalled compositor surface while preserving the
+        // existing full-page/default screenshot behavior.
+        fromSurface: needsOverride ? false : undefined,
+        optimizeForSpeed: needsOverride ? true : undefined,
         captureBeyondViewport: !needsOverride && fullPage,
       });
       const base64 = isRecord(result) && typeof result.data === 'string' ? result.data : '';

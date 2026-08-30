@@ -894,6 +894,7 @@ cli({
             throw new CommandExecutionError(`${verb} could not be verified: no success marker or post-submit navigation was observed. ` +
                 (finalUrl ? `Current URL: ${finalUrl}` : 'Current URL was empty.'));
         }
+        page.allowWindowClose?.();
         return [
             {
                 status: `✅ ${verb}`,

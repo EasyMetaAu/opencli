@@ -4,6 +4,7 @@ import {
     buildDescriptionWithTags,
     PUBLISH_ERROR_CODES,
     classifyPlatformFailure,
+    publishFailureDetails,
     throwPublishFailure,
     requireBrowserUploadSupport,
     setFileInput,
@@ -24,11 +25,42 @@ const FILE_SELECTORS = [
 const POLL_MS = 1500;
 const DIALOG_TIMEOUT_MS = 60_000;
 const PUBLISH_TIMEOUT_MS = 120_000;
+const PUBLISH_PROGRESS_PREFIX = 'OPENCLI_PUBLISH_PROGRESS_V1 ';
+const PUBLISH_PROGRESS_HEARTBEAT_MS = 30_000;
+const PROCESSING_START_STALL_MS = 120_000;
+const IDENTITY_VERIFICATION_WAIT_MS = 120_000;
+const IDENTITY_VERIFICATION_POLL_MS = 1_000;
+const UI_ACTION_SETTLE_SEC = 1;
+
+function youtubeFailureDetails(phase, reasonCode, publicWriteStarted = false, observations) {
+    return publishFailureDetails(phase, reasonCode, publicWriteStarted, observations);
+}
+
+function throwYouTubeFailure(code, phase, reasonCode, message, publicWriteStarted = false, observations) {
+    throwPublishFailure(code, message, undefined, youtubeFailureDetails(phase, reasonCode, publicWriteStarted, observations));
+}
+
+function settingReasonKey(settingName) {
+    return String(settingName || 'setting').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+}
 
 function debugPublish(msg) {
     if (process.env.OPENCLI_DEBUG_PUBLISH) {
         process.stderr.write(`[youtube publish][debug] ${msg}\n`);
     }
+}
+
+function emitPublishProgress(probe, elapsedMs) {
+    const workflowStep = /^[A-Z_]+$/.test(probe?.step || '') ? probe.step : 'UNKNOWN';
+    const progressPct = Number.isFinite(probe?.progressPct)
+        ? Math.max(0, Math.min(100, Math.round(probe.progressPct)))
+        : null;
+    process.stderr.write(`${PUBLISH_PROGRESS_PREFIX}${JSON.stringify({
+        schemaVersion: 1,
+        workflowStep,
+        elapsedMs: Math.max(0, Math.round(elapsedMs)),
+        progressPct,
+    })}\n`);
 }
 
 function unsupportedForInput(input) {
@@ -50,7 +82,7 @@ function unsupportedForInput(input) {
 async function assertYouTubeLoggedIn(page) {
     const state = await page.evaluate(`
         (() => {
-            const text = (document.body?.innerText || '').replace(/\s+/g, ' ');
+            const text = ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ');
             const url = location.href;
             if (/accounts\.google\.com|ServiceLogin/i.test(url) || /sign in|登录/i.test(text) && !/channel dashboard|studio|内容|信息中心/i.test(text)) {
                 return { ok: false, message: 'YouTube Studio requires login' };
@@ -61,6 +93,42 @@ async function assertYouTubeLoggedIn(page) {
     if (!state?.ok) {
         throw new AuthRequiredError(DOMAIN, state?.message || 'YouTube Studio requires login');
     }
+}
+
+async function ensureUsableYouTubeViewport(page) {
+    const readViewport = async () => page.evaluate(`(() => ({ width: window.innerWidth, height: window.innerHeight }))()`);
+    let viewport = await readViewport();
+    let width = Number(viewport?.width || 0);
+    let height = Number(viewport?.height || 0);
+    if (width >= 800 && height >= 600) return viewport;
+
+    try {
+        const targetId = page.getActivePage?.();
+        const window = await page.cdp?.('Browser.getWindowForTarget', targetId ? { targetId } : {});
+        const windowId = Number(window?.windowId);
+        if (Number.isInteger(windowId)) {
+            if (window?.bounds?.windowState && window.bounds.windowState !== 'normal') {
+                await page.cdp('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } });
+            }
+            await page.cdp('Browser.setWindowBounds', { windowId, bounds: { width: 1280, height: 900 } });
+            await page.wait({ time: 0.5 });
+            viewport = await readViewport();
+            width = Number(viewport?.width || 0);
+            height = Number(viewport?.height || 0);
+            if (width >= 800 && height >= 600) return viewport;
+        }
+    } catch {
+        // Fall through to the existing pre-upload safety error.
+    }
+
+    throwYouTubeFailure(
+        PUBLISH_ERROR_CODES.browserUnsupported,
+        'preparing',
+        'browser_viewport_too_small',
+        `YouTube browser viewport is ${width}x${height}; expected at least 800x600`,
+        false,
+        { dialogPresent: false },
+    );
 }
 
 async function openUploadDialog(page) {
@@ -77,14 +145,17 @@ async function openUploadDialog(page) {
         })()
     `);
     if (clicked?.ok) {
-        await page.wait({ time: 1 });
+        await page.wait({ time: 1 + UI_ACTION_SETTLE_SEC });
         const uploadClicked = await page.evaluate(`
             (() => {
                 ${visibleElementScript()}
                 return clickByLabels(['Upload videos', '上传视频']);
             })()
         `);
-        if (uploadClicked?.ok) return;
+        if (uploadClicked?.ok) {
+            await page.wait({ time: UI_ACTION_SETTLE_SEC });
+            return;
+        }
     }
 }
 
@@ -99,7 +170,7 @@ async function waitForDetailsDialog(page) {
     while (Date.now() < deadline) {
         const result = await page.evaluate(`
             (() => {
-                const text = (document.body?.innerText || '').replace(/\s+/g, ' ');
+                const text = ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ');
                 const dlg = document.querySelector('ytcp-uploads-dialog');
                 const step = dlg ? (dlg.getAttribute('workflow-step') || '') : '';
                 if (/accounts\.google\.com|sign in|登录/i.test(location.href + ' ' + text) && !dlg) {
@@ -121,10 +192,10 @@ async function waitForDetailsDialog(page) {
             })()
         `);
         if (result?.ok) return;
-        classifyPlatformFailure(PLATFORM, DOMAIN, result, 'YouTube upload failed');
+        classifyPlatformFailure(PLATFORM, DOMAIN, result, 'YouTube upload failed', youtubeFailureDetails('uploading', 'upload_error'));
         await page.wait({ time: POLL_MS / 1000 });
     }
-    throwPublishFailure(PUBLISH_ERROR_CODES.uploadFailed, 'YouTube upload details dialog did not appear before timeout');
+    throwYouTubeFailure(PUBLISH_ERROR_CODES.uploadFailed, 'uploading', 'upload_dialog_timeout', 'YouTube upload details dialog did not appear before timeout');
 }
 
 async function fillYouTubeDetails(page, title, description) {
@@ -142,11 +213,15 @@ async function fillYouTubeDetails(page, title, description) {
                 ${visibleElementScript()}
                 const boxes = Array.from(document.querySelectorAll('[contenteditable="true"], textarea, input[type="text"]'))
                     .filter((el) => {
-                        const label = (el.getAttribute('aria-label') || el.closest('[aria-label]')?.getAttribute('aria-label') || '').toLowerCase();
+                        const parent = el.closest('[aria-label]');
+                        const label = (el.getAttribute('aria-label') || (parent && parent.getAttribute('aria-label')) || '').toLowerCase();
                         const text = (el.innerText || el.value || '').trim();
                         return !label.includes('search') && text.length < 5000;
                     });
-                const labelOf = (el) => (el.getAttribute('aria-label') || el.closest('[aria-label]')?.getAttribute('aria-label') || '').toLowerCase();
+                const labelOf = (el) => {
+                    const parent = el.closest('[aria-label]');
+                    return (el.getAttribute('aria-label') || (parent && parent.getAttribute('aria-label')) || '').toLowerCase();
+                };
                 const titleBox = boxes.find((el) => /标题|title/.test(labelOf(el)));
                 const descBox = boxes.find((el) => el !== titleBox && /介绍|描述|说明|describe|description|tell viewers/.test(labelOf(el)));
                 // Fallback to positional (title first, desc second) if labels ever change.
@@ -160,12 +235,13 @@ async function fillYouTubeDetails(page, title, description) {
         `, { videoTitle: title, videoDescription: description });
         if (result?.ok) {
             debugPublish(`fillYouTubeDetails: ${JSON.stringify(result)}`);
+            await page.wait({ time: UI_ACTION_SETTLE_SEC });
             return;
         }
         await page.wait({ time: 0.6 });
     }
     // Exhausted: surface as the platform error the caller expects.
-    classifyPlatformFailure(PLATFORM, DOMAIN, { error: 'platform', message: 'YouTube title field was not found' }, 'YouTube details fill failed');
+    classifyPlatformFailure(PLATFORM, DOMAIN, { error: 'platform', message: 'YouTube title field was not found' }, 'YouTube details fill failed', youtubeFailureDetails('details', 'title_field_missing'));
 }
 
 
@@ -251,25 +327,77 @@ export function classifyYouTubePublishState({ text = '', pageText = '', anchors 
 
 async function waitForCurrentUploadVideo(page) {
     const deadline = Date.now() + DIALOG_TIMEOUT_MS;
+    let lastObservation = {
+        workflowStep: null,
+        progressPct: null,
+        dialogPresent: false,
+        candidateLinkCount: 0,
+        uploadComplete: false,
+    };
     while (Date.now() < deadline) {
-        const receipt = await page.evaluate(`
+        const receipt = await page.evaluate(String.raw`
             (() => {
                 const dlg = document.querySelector('ytcp-uploads-dialog');
-                if (!dlg) return { present: false, candidates: [] };
+                if (!dlg) return {
+                    present: false,
+                    workflowStep: null,
+                    progressPct: null,
+                    candidateLinkCount: 0,
+                    uploadComplete: false,
+                    candidates: [],
+                };
                 const nodes = Array.from(dlg.querySelectorAll(
                     '#share-url, a[href*="youtu.be/"], a[href*="youtube.com/watch"], input, textarea'
                 ));
+                const candidates = nodes.map((el) => el.href || el.value || el.textContent || '').filter(Boolean);
+                const candidateLinks = candidates.filter((value) => /youtu\.be\/|youtube\.com\/(?:watch|shorts|studio)/i.test(value));
+                const walker = document.createTreeWalker(dlg, NodeFilter.SHOW_TEXT);
+                const dialogParts = [];
+                let dialogNode;
+                while ((dialogNode = walker.nextNode())) dialogParts.push(dialogNode.nodeValue || '');
+                const dialogText = dialogParts.join(' ').replace(/\s+/g, ' ').trim();
+                const progressEl = dlg.querySelector('[role="progressbar"], ytcp-video-upload-progress, paper-progress');
+                const progressText = dialogText.match(/(\d{1,3})\s*%/);
+                const progressValue = progressEl
+                    ? (progressEl.getAttribute('aria-valuenow') || progressEl.getAttribute('value') || '')
+                    : '';
+                const progressPct = progressText
+                    ? Number(progressText[1])
+                    : progressValue !== '' && Number.isFinite(Number(progressValue))
+                        ? Number(progressValue)
+                        : null;
+                const uploadComplete = progressPct >= 100
+                    || /upload complete|upload finished|上传完毕|上传完成|已完成上传/i.test(dialogText);
                 return {
                     present: true,
-                    candidates: [
-                        ...nodes.map((el) => el.href || el.value || el.textContent || ''),
-                        dlg.textContent || '',
-                    ].filter(Boolean),
+                    workflowStep: dlg.getAttribute('workflow-step') || null,
+                    progressPct,
+                    candidateLinkCount: candidateLinks.length,
+                    uploadComplete,
+                    candidates: [...candidates, dialogText].filter(Boolean),
                 };
             })()
         `);
+        lastObservation = {
+            workflowStep: /^[A-Z_]+$/.test(receipt?.workflowStep || '') ? receipt.workflowStep : null,
+            progressPct: typeof receipt?.progressPct === 'number' && Number.isFinite(receipt.progressPct)
+                ? Math.max(0, Math.min(100, Math.round(receipt.progressPct)))
+                : null,
+            dialogPresent: receipt?.present === true,
+            candidateLinkCount: Number.isInteger(receipt?.candidateLinkCount) && receipt.candidateLinkCount >= 0
+                ? Math.min(receipt.candidateLinkCount, 100)
+                : 0,
+            uploadComplete: receipt?.uploadComplete === true,
+        };
         if (!receipt?.present) {
-            throwPublishFailure(PUBLISH_ERROR_CODES.uploadFailed, 'YouTube upload dialog closed before the current video ID was captured');
+            throwYouTubeFailure(
+                PUBLISH_ERROR_CODES.uploadFailed,
+                'uploading',
+                'upload_dialog_closed',
+                'YouTube upload dialog closed before the current video ID was captured',
+                false,
+                lastObservation,
+            );
         }
         for (const candidate of receipt.candidates || []) {
             for (const url of [candidate, ...youtubeUrlsInText(candidate)]) {
@@ -279,7 +407,14 @@ async function waitForCurrentUploadVideo(page) {
         }
         await page.wait({ time: POLL_MS / 1000 });
     }
-    throwPublishFailure(PUBLISH_ERROR_CODES.uploadFailed, 'YouTube upload dialog did not expose the current video ID before timeout');
+    throwYouTubeFailure(
+        PUBLISH_ERROR_CODES.uploadFailed,
+        'uploading',
+        'video_id_missing',
+        'YouTube upload dialog did not expose the current video ID before timeout',
+        false,
+        lastObservation,
+    );
 }
 
 /**
@@ -292,7 +427,7 @@ async function waitForCurrentUploadVideo(page) {
  * from "button missing" in one round-trip.
  */
 async function readWorkflowStep(page) {
-    return page.evaluate(`
+    const probe = await page.evaluate(String.raw`
         (() => {
             const dlg = document.querySelector('ytcp-uploads-dialog');
             if (!dlg) return { present: false };
@@ -307,50 +442,91 @@ async function readWorkflowStep(page) {
             // step — which is the REVIEW step, NOT a separate VISIBILITY step.
             // Their presence, not workflow-step, is the reliable "we can pick
             // privacy now" signal.
-            const box = (el) => { if (!el) return false; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-            const privacyRadio = dlg.querySelector('[name="PUBLIC"], [name="UNLISTED"], [name="PRIVATE"]');
+            const box = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                const style = getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+            };
+            const radioClickTarget = (el) => [
+                el && el.querySelector ? el.querySelector('#radioContainer') : null,
+                el && el.querySelector ? el.querySelector('#radioLabel') : null,
+                el,
+            ].filter(Boolean).find(box) || null;
+            const privacyRadios = Array.from(dlg.querySelectorAll('[name="PUBLIC"], [name="UNLISTED"], [name="PRIVATE"]'));
             // privacyReady means "laid out"; the radio often sits in the DOM at
             // rect 0×0 long before that. Reporting presence separately is what
             // lets the pager tell "YouTube is still processing the final step"
             // apart from "the flow never got there at all".
-            const privacyPresent = !!privacyRadio;
+            const privacyPresent = privacyRadios.length > 0;
+            const privacyReady = privacyRadios.some((radio) => !!radioClickTarget(radio));
+            const identityButton = document.querySelector('ytcp-auth-confirmation-dialog #confirm-button button');
+            const identityVerificationPresent = box(identityButton);
             // The dialog is Shady DOM and mostly laid out at 0×0, so innerText
-            // reads empty — textContent does not depend on layout, so it is the
-            // only route to any processing/progress copy. Diagnostic only: the
-            // paging decision below never depends on these fields.
-            const dialogText = (dlg.textContent || '').replace(/\s+/g, ' ').trim();
+            // reads empty. Walk only its real descendant text nodes: the host's
+            // textContent can leak background dashboard copy.
+            const scopedText = (root) => {
+                if (!root) return '';
+                const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                const parts = [];
+                let node;
+                while ((node = walker.nextNode())) parts.push(node.nodeValue || '');
+                return parts.join(' ').replace(/\s+/g, ' ').trim();
+            };
+            const dialogText = scopedText(dlg);
+            const visibleText = (el) => {
+                const r = el.getBoundingClientRect();
+                const style = getComputedStyle(el);
+                return r.width > 0 && r.height > 0
+                    && style.display !== 'none'
+                    && style.visibility !== 'hidden'
+                    ? (scopedText(el) || el.innerText || '').trim()
+                    : '';
+            };
+            const uploadDialogError = [
+                ...dlg.querySelectorAll('ytcp-error-section #error-message, ytcp-error-section [role="alert"]'),
+            ].some((el) => visibleText(el).length > 0)
+                || [...document.querySelectorAll('ytcp-permanent-operational-error-manager [role="dialog"]')]
+                    .some((el) => /糟糕，出了点问题|something went wrong/i.test(visibleText(el)));
             const pct = dialogText.match(/(\d{1,3})\s*%/);
             const progressEl = dlg.querySelector('[role="progressbar"], ytcp-video-upload-progress, paper-progress');
-            const radioSelected = (el) => [el, el?.closest?.('[role="radio"]'), el?.querySelector?.('[role="radio"]'), el?.querySelector?.('input[type="radio"]')]
+            const radioSelected = (el) => [el, el && el.closest ? el.closest('[role="radio"]') : null, el && el.querySelector ? el.querySelector('[role="radio"]') : null, el && el.querySelector ? el.querySelector('input[type="radio"]') : null]
                 .filter(Boolean)
                 .some((node) => node.checked === true
-                    || node.getAttribute?.('aria-checked') === 'true'
-                    || node.getAttribute?.('checked') === ''
-                    || node.getAttribute?.('checked') === 'true'
-                    || node.classList?.contains('iron-selected')
-                    || node.classList?.contains('checked'));
+                    || (node.getAttribute && node.getAttribute('aria-checked') === 'true')
+                    || (node.getAttribute && node.getAttribute('checked') === '')
+                    || (node.getAttribute && node.getAttribute('checked') === 'true')
+                    || (node.classList && node.classList.contains('iron-selected'))
+                    || (node.classList && node.classList.contains('checked')));
             const selected = ['PUBLIC', 'UNLISTED', 'PRIVATE']
                 .map((name) => dlg.querySelector('[name="' + name + '"]'))
                 .find(radioSelected);
-            const selectedPrivacy = (selected?.getAttribute('name') || '').toLowerCase();
-            const checksText = (
-                dlg.querySelector('ytcp-video-checks, ytcp-video-checks-status, [id*="checks"]')?.textContent
-                || dialogText
-            ).replace(/\s+/g, ' ').trim();
+            const selectedPrivacy = (selected ? selected.getAttribute('name') : '').toLowerCase();
+            const checksEl = dlg.querySelector('ytcp-video-checks, ytcp-video-checks-status, [id*="checks"]');
+            const checksText = scopedText(checksEl) || dialogText;
             // Avoid broad "checks ... complete" matching: the warning copy says
             // "before your checks are complete" / "检查完成前" while work is active.
             const checksComplete = /checks complete(?:[.!。！]|$)|checks? (?:have )?finished|no issues found|copyright check complete|检查完毕|检查已完成|检查完成[。！]|未发现(?:任何)?问题/i.test(checksText);
-            const progressValue = progressEl?.getAttribute('aria-valuenow') || progressEl?.getAttribute('value') || '';
+            const progressValue = progressEl
+                ? (progressEl.getAttribute('aria-valuenow') || progressEl.getAttribute('value') || '')
+                : '';
             const progressPercent = pct
                 ? Number(pct[1])
                 : progressValue !== '' && Number.isFinite(Number(progressValue))
                     ? Number(progressValue)
                     : null;
+            const candidateLinkCount = Array.from(dlg.querySelectorAll(
+                '#share-url, a[href*="youtu.be/"], a[href*="youtube.com/watch"], input, textarea'
+            )).map((el) => el.href || el.value || el.textContent || '')
+                .filter((value) => /youtu\.be\/|youtube\.com\/(?:watch|shorts|studio)/i.test(value)).length;
             const uploadComplete = checksComplete
                 || progressPercent >= 100
-                || (progressPercent === null && /upload complete|upload finished|上传完毕|上传完成|已完成上传/i.test(dialogText));
+                || /upload complete|upload finished|上传完毕|上传完成|已完成上传/i.test(dialogText);
+            const processingEl = dlg.querySelector('ytcp-video-info') || dlg.querySelector('ytcp-video-upload-progress');
+            const processingText = scopedText(processingEl) || dialogText;
+            const processingPending = /processing (?:will|is about to) (?:begin|start)|creating (?:a )?link|即将开始处理|正在创建链接/i.test(processingText);
             const processingComplete = checksComplete
-                || /processing complete|processing finished|处理完毕|处理完成/i.test(dialogText);
+                || (!processingPending && /processing complete|processing finished|处理完毕|处理完成/i.test(processingText));
             const stillCheckingWarning = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], ytcp-dialog')).some((dialog) => {
                 const text = (dialog.innerText || dialog.textContent || '').replace(/\s+/g, ' ').trim();
                 return /still checking your content|checks? (?:is|are) still running|我们仍在检查你的内容|检查尚未完成/i.test(text);
@@ -362,19 +538,152 @@ async function readWorkflowStep(page) {
                 nextDisabled: next.disabled,
                 doneFound: done.found,
                 doneDisabled: done.disabled,
-                privacyReady: box(privacyRadio),
+                privacyReady,
                 privacyPresent,
                 selectedPrivacy,
                 uploadComplete,
                 processingComplete,
+                processingPending,
                 checksComplete,
                 stillCheckingWarning,
+                uploadDialogError,
+                identityVerificationPresent,
                 progressPct: progressPercent,
                 progressValue,
+                candidateLinkCount,
                 progressText: dialogText.slice(0, 200),
             };
         })()
     `);
+    if (probe?.uploadDialogError) {
+        throwYouTubeFailure(
+            PUBLISH_ERROR_CODES.platformError,
+            'checks',
+            'checks_platform_error',
+            'YouTube upload dialog reported a platform processing error',
+            false,
+            {
+                workflowStep: /^[A-Z_]+$/.test(probe.step || '') ? probe.step : null,
+                progressPct: Number.isFinite(probe.progressPct) ? Math.max(0, Math.min(100, Math.round(probe.progressPct))) : null,
+                dialogPresent: true,
+                nextFound: Boolean(probe.nextFound),
+                nextDisabled: Boolean(probe.nextDisabled),
+                doneFound: Boolean(probe.doneFound),
+                doneDisabled: Boolean(probe.doneDisabled),
+                privacyPresent: Boolean(probe.privacyPresent),
+                privacyReady: Boolean(probe.privacyReady),
+                candidateLinkCount: Number.isInteger(probe.candidateLinkCount) ? Math.min(100, Math.max(0, probe.candidateLinkCount)) : 0,
+                uploadComplete: Boolean(probe.uploadComplete),
+                processingComplete: Boolean(probe.processingComplete),
+                checksComplete: Boolean(probe.checksComplete),
+            },
+        );
+    }
+    return probe;
+}
+
+async function continueIdentityVerification(page, {
+    waitMs = IDENTITY_VERIFICATION_WAIT_MS,
+    pollMs = IDENTITY_VERIFICATION_POLL_MS,
+} = {}) {
+    const activeTargetId = page.getActivePage?.();
+    const readTargets = async () => {
+        if (typeof page.cdp !== 'function') return [];
+        try {
+            const result = await page.cdp('Target.getTargets', {});
+            return Array.isArray(result?.targetInfos) ? result.targetInfos : [];
+        } catch {
+            return [];
+        }
+    };
+    // Ignore an unrelated, already-open Google tab. A verification target is
+    // relevant when it is new, navigated, or opened by the YouTube target.
+    const beforeTargets = await readTargets();
+    const beforeTargetUrls = new Map(
+        beforeTargets
+            .map((target) => [target?.targetId || target?.id, target?.url])
+            .filter(([id]) => Boolean(id)),
+    );
+
+    try {
+        await page.wait({ time: UI_ACTION_SETTLE_SEC });
+        await page.click('ytcp-auth-confirmation-dialog #confirm-button button');
+    } catch (error) {
+        throwYouTubeFailure(
+            PUBLISH_ERROR_CODES.platformError,
+            'confirmation',
+            'identity_verification_required',
+            `YouTube identity verification could not be continued: ${error?.message || error}`,
+            false,
+            { workflowStep: 'REVIEW', dialogPresent: true },
+        );
+    }
+
+    // Give the confirmation flow time to open the Google challenge target.
+    await page.wait({ time: 2 + UI_ACTION_SETTLE_SEC });
+    const verificationStartedAt = Date.now();
+    let nextHeartbeatAt = verificationStartedAt;
+    let lastState = { confirmationPresent: true, googleAccountsPage: false };
+    let sawGoogleChallenge = false;
+
+    while (true) {
+        const targets = await readTargets();
+        const googleChallengePresent = targets.some((target) => {
+            if (!target || !['page', 'tab'].includes(target.type)) return false;
+            let isGoogle = false;
+            try {
+                isGoogle = new URL(target.url).hostname.toLowerCase() === 'accounts.google.com';
+            } catch {
+                return false;
+            }
+            if (!isGoogle) return false;
+            const targetId = target.targetId || target.id;
+            return targetId === activeTargetId
+                || !beforeTargetUrls.has(targetId)
+                || beforeTargetUrls.get(targetId) !== target.url
+                || target.openerId === activeTargetId;
+        });
+
+        try {
+            lastState = await page.evaluate(`
+                (() => {
+                    const button = document.querySelector('ytcp-auth-confirmation-dialog #confirm-button button');
+                    if (!button) return { confirmationPresent: false, googleAccountsPage: location.hostname === 'accounts.google.com' };
+                    const rect = button.getBoundingClientRect();
+                    const style = getComputedStyle(button);
+                    return {
+                        confirmationPresent: rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden',
+                        googleAccountsPage: location.hostname === 'accounts.google.com',
+                    };
+                })()
+            `);
+        } catch {
+            lastState = { confirmationPresent: true, googleAccountsPage: false };
+        }
+
+        const blocked = googleChallengePresent || lastState?.googleAccountsPage || lastState?.confirmationPresent;
+        if (!blocked) return;
+        sawGoogleChallenge = sawGoogleChallenge || googleChallengePresent || lastState?.googleAccountsPage === true;
+
+        const elapsedMs = Date.now() - verificationStartedAt;
+        if (elapsedMs >= waitMs) break;
+        if (elapsedMs >= nextHeartbeatAt - verificationStartedAt) {
+            emitPublishProgress({ step: 'REVIEW', progressPct: null }, elapsedMs);
+            nextHeartbeatAt = Date.now() + PUBLISH_PROGRESS_HEARTBEAT_MS;
+        }
+        await page.wait({ time: Math.max(0.1, pollMs / 1000) });
+    }
+
+    throwYouTubeFailure(
+        PUBLISH_ERROR_CODES.platformError,
+        'confirmation',
+        'identity_verification_required',
+        sawGoogleChallenge
+            ? 'YouTube identity verification was not completed within the manual verification window'
+            : 'YouTube requires manual Google identity verification before publishing',
+        false,
+        { workflowStep: 'REVIEW', dialogPresent: true },
+    );
 }
 
 /**
@@ -393,20 +702,33 @@ async function clickAndVerifyYouTubeRadio(page, { nameSelectors = [], labels = [
                     || el.getAttribute('aria-checked') === 'true'
                     || checkedAttr === ''
                     || checkedAttr === 'true'
-                    || el.classList?.contains('iron-selected')
-                    || el.classList?.contains('checked');
+                    || (el.classList && el.classList.contains('iron-selected'))
+                    || (el.classList && el.classList.contains('checked'));
             }
             const dialog = document.querySelector('ytcp-uploads-dialog');
             const root = dialog || document;
             // Pass 0: stable name attribute — survives UI copy / i18n changes.
-            // Do NOT gate on isVisible: YouTube's Polymer radios (made-for-kids,
-            // privacy) can be laid out at rect 0×0 while the step loads. Return
-            // the scoped selector so page.click can use a native CDP click as
-            // soon as the radio has a real box, with its built-in JS fallback.
+            // Prefer the rendered inner control. page.click() scrolls it into
+            // view before dispatching a native click and keeps a JS fallback.
             for (const sel of nameSelectors) {
                 const el = root.querySelector(sel);
                 if (el) {
-                    return { ok: true, via: 'attr', sel, targetSelector: dialog ? 'ytcp-uploads-dialog ' + sel : sel };
+                    const baseSelector = dialog ? 'ytcp-uploads-dialog ' + sel : sel;
+                    const candidates = [
+                        { el: el.querySelector('#radioContainer'), suffix: ' #radioContainer' },
+                        { el: el.querySelector('#radioLabel'), suffix: ' #radioLabel' },
+                        { el, suffix: '' },
+                    ];
+                    for (const candidate of candidates) {
+                        if (!candidate.el || !isVisible(candidate.el)) continue;
+                        return {
+                            ok: true,
+                            via: 'attr',
+                            sel,
+                            targetSelector: baseSelector + candidate.suffix,
+                        };
+                    }
+                    return { ok: true, via: 'attr', sel, targetSelector: baseSelector };
                 }
             }
             // Pass 1: human-label substring fallback (legacy behavior).
@@ -427,30 +749,35 @@ async function clickAndVerifyYouTubeRadio(page, { nameSelectors = [], labels = [
         if (!required && /radio was not found/i.test(result?.message || '')) {
             return { ok: false, skipped: true, message: result?.message || `YouTube ${settingName} radio was not found` };
         }
-        throwPublishFailure(PUBLISH_ERROR_CODES.platformError, result?.message || `YouTube ${settingName} radio was not found`);
+        throwYouTubeFailure(PUBLISH_ERROR_CODES.platformError, 'details', `${settingReasonKey(settingName)}_radio_missing`, result?.message || `YouTube ${settingName} radio was not found`);
     }
 
     if (result.via === 'attr') {
         try {
             await page.click(result.targetSelector);
         } catch (error) {
-            throwPublishFailure(PUBLISH_ERROR_CODES.platformError, `YouTube ${settingName} radio click failed: ${error?.message || error}`);
+            throwYouTubeFailure(PUBLISH_ERROR_CODES.platformError, 'details', `${settingReasonKey(settingName)}_radio_click_failed`, `YouTube ${settingName} radio click failed: ${error?.message || error}`);
         }
     }
 
-    await page.wait({ time: 0.8 });
+    await page.wait({ time: 0.8 + UI_ACTION_SETTLE_SEC });
     const verified = await page.evaluateWithArgs(`
         (() => {
             function radioSelected(el) {
-                const nodes = [el, el.closest?.('[role="radio"]'), el.querySelector?.('[role="radio"]'), el.querySelector?.('input[type="radio"]')].filter(Boolean);
+                const nodes = [
+                    el,
+                    el && el.closest ? el.closest('[role="radio"]') : null,
+                    el && el.querySelector ? el.querySelector('[role="radio"]') : null,
+                    el && el.querySelector ? el.querySelector('input[type="radio"]') : null,
+                ].filter(Boolean);
                 return nodes.some((node) => {
-                    const checkedAttr = node.getAttribute?.('checked');
+                    const checkedAttr = node.getAttribute ? node.getAttribute('checked') : null;
                     return node.checked === true
-                        || node.getAttribute?.('aria-checked') === 'true'
+                        || (node.getAttribute && node.getAttribute('aria-checked') === 'true')
                         || checkedAttr === ''
                         || checkedAttr === 'true'
-                        || node.classList?.contains('iron-selected')
-                        || node.classList?.contains('checked');
+                        || (node.classList && node.classList.contains('iron-selected'))
+                        || (node.classList && node.classList.contains('checked'));
                 });
             }
             const root = document.querySelector('ytcp-uploads-dialog') || document;
@@ -473,12 +800,12 @@ async function clickAndVerifyYouTubeRadio(page, { nameSelectors = [], labels = [
         })()
     `, { nameSelectors, labels, settingName });
     if (!verified?.ok) {
-        throwPublishFailure(PUBLISH_ERROR_CODES.platformError, verified?.message || `YouTube ${settingName} radio selection could not be confirmed`);
+        throwYouTubeFailure(PUBLISH_ERROR_CODES.platformError, 'details', `${settingReasonKey(settingName)}_radio_unconfirmed`, verified?.message || `YouTube ${settingName} radio selection could not be confirmed`);
     }
     return verified;
 }
 
-async function chooseNotMadeForKids(page, madeForKids) {
+async function chooseNotMadeForKids(page, madeForKids = false) {
     // Anchor on the stable radio `name` (language-independent); keep human labels
     // as fallback. The made-for-kids answer is MANDATORY — an unselected radio
     // keeps #next-button disabled (0×0), so the whole flow stalls on DETAILS.
@@ -576,6 +903,8 @@ async function advanceToPrivacyStep(page, {
     budgetMs = DEFAULT_NEXT_BUDGET_MS,
     reachReviewMs = REACH_REVIEW_BUDGET_MS,
     privacyRadio = null,
+    heartbeatMs = PUBLISH_PROGRESS_HEARTBEAT_MS,
+    processingStartStallMs = PROCESSING_START_STALL_MS,
 } = {}) {
     const startedAt = Date.now();
     const reachReviewDeadline = startedAt + reachReviewMs;
@@ -587,6 +916,9 @@ async function advanceToPrivacyStep(page, {
     let privacySelected = false;
     let lastStep = '';
     let lastProbe = null;
+    let lastHeartbeatStep = '';
+    let nextHeartbeatAt = startedAt;
+    let processingPendingSince = null;
     let ticks = 0;
     while (true) {
         // min() so a small --timeout is never inflated by the reach-REVIEW floor.
@@ -595,16 +927,60 @@ async function advanceToPrivacyStep(page, {
 
         const probe = await readWorkflowStep(page);
         if (!probe?.present) {
-            throwPublishFailure(PUBLISH_ERROR_CODES.platformError, 'YouTube upload dialog closed before the visibility step was reached');
+            throwYouTubeFailure(PUBLISH_ERROR_CODES.platformError, 'checks', 'checks_dialog_closed', 'YouTube upload dialog closed before the visibility step was reached');
         }
         lastProbe = probe;
         lastStep = probe.step || lastStep;
+        const now = Date.now();
+        if (now >= nextHeartbeatAt || probe.step !== lastHeartbeatStep) {
+            emitPublishProgress(probe, now - startedAt);
+            lastHeartbeatStep = probe.step || '';
+            nextHeartbeatAt = now + Math.max(1, heartbeatMs);
+        }
         // REVIEW, or a privacy radio already mounted (even at 0×0), both mean
         // the final step is up and the remaining wait is server-side processing.
         if (probe.step === 'REVIEW' || probe.privacyPresent) sawReview = true;
+        if (probe.identityVerificationPresent) {
+            processingPendingSince = null;
+            await continueIdentityVerification(page);
+            continue;
+        }
+        if (probe.step === 'REVIEW'
+            && probe.uploadComplete
+            && probe.processingPending
+            && Number(probe.candidateLinkCount || 0) === 0) {
+            if (processingPendingSince === null) processingPendingSince = now;
+            if (now - processingPendingSince >= processingStartStallMs) {
+                throwYouTubeFailure(
+                    PUBLISH_ERROR_CODES.platformError,
+                    'checks',
+                    'processing_not_started',
+                    `YouTube upload finished, but processing and share-link creation did not start within ${Math.round(processingStartStallMs / 1000)}s`,
+                    false,
+                    {
+                        workflowStep: 'REVIEW',
+                        progressPct: Number.isFinite(probe.progressPct) ? Math.max(0, Math.min(100, Math.round(probe.progressPct))) : null,
+                        dialogPresent: true,
+                        candidateLinkCount: 0,
+                        nextFound: Boolean(probe.nextFound),
+                        nextDisabled: Boolean(probe.nextDisabled),
+                        doneFound: Boolean(probe.doneFound),
+                        doneDisabled: Boolean(probe.doneDisabled),
+                        privacyPresent: Boolean(probe.privacyPresent),
+                        privacyReady: Boolean(probe.privacyReady),
+                        uploadComplete: true,
+                        processingComplete: false,
+                        checksComplete: Boolean(probe.checksComplete),
+                        sawReview: true,
+                    },
+                );
+            }
+        } else {
+            processingPendingSince = null;
+        }
         // A mounted 0x0 Polymer radio accepts a synthetic el.click() and even
         // flips aria-checked, but YouTube may keep its internal visibility model
-        // on Private. Wait for a real box so page.click dispatches native mouse
+        // on Private. Wait for a real host/child box so nativeClick dispatches mouse
         // events; do not treat checked="false" as selected.
         if (privacyRadio && probe.privacyReady && !privacySelected) {
             const selected = await clickAndVerifyYouTubeRadio(page, { ...privacyRadio, required: false }).catch(() => null);
@@ -649,11 +1025,9 @@ async function advanceToPrivacyStep(page, {
             })()
         `);
         if (ticks % 10 === 1) debugPublish(`advanceToPrivacyStep: click result=${JSON.stringify(clicked)}`);
-        await page.wait({ time: 1.2 });
+        await page.wait({ time: clicked?.ok ? 1.2 + UI_ACTION_SETTLE_SEC : 1.2 });
     }
     const waitedS = Math.round((Date.now() - startedAt) / 1000);
-    const screenshotPath = '/tmp/youtube_visibility_debug.png';
-    try { await page.screenshot({ path: screenshotPath }); } catch { /* screenshot is best-effort */ }
     const state = JSON.stringify({
         step: lastStep || 'no upload step detected',
         nextFound: Boolean(lastProbe?.nextFound),
@@ -661,6 +1035,7 @@ async function advanceToPrivacyStep(page, {
         doneFound: Boolean(lastProbe?.doneFound),
         privacyPresent: Boolean(lastProbe?.privacyPresent),
         privacyReady: Boolean(lastProbe?.privacyReady),
+        candidateLinkCount: Number(lastProbe?.candidateLinkCount || 0),
         uploadComplete: Boolean(lastProbe?.uploadComplete),
         processingComplete: Boolean(lastProbe?.processingComplete),
         checksComplete: Boolean(lastProbe?.checksComplete),
@@ -672,14 +1047,31 @@ async function advanceToPrivacyStep(page, {
     const hint = sawReview
         ? 'the video is likely still processing — raise --timeout (or OPENCLI_YOUTUBE_NEXT_TIMEOUT_MS) to wait longer'
         : 'the dialog never reached the REVIEW step — check the details / made-for-kids step rather than raising the timeout';
-    throwPublishFailure(
+    throwYouTubeFailure(
         PUBLISH_ERROR_CODES.platformError,
-        `YouTube visibility options did not appear after ${waitedS}s (last state: ${state}); ${hint}; screenshot: ${screenshotPath}`,
+        'checks',
+        'checks_timeout',
+        `YouTube visibility options did not appear after ${waitedS}s (last state: ${state}); ${hint}`,
+        false,
+        {
+            workflowStep: /^[A-Z_]+$/.test(lastStep) ? lastStep : null,
+            nextFound: Boolean(lastProbe?.nextFound),
+            nextDisabled: Boolean(lastProbe?.nextDisabled),
+            doneFound: Boolean(lastProbe?.doneFound),
+            doneDisabled: Boolean(lastProbe?.doneDisabled),
+            privacyPresent: Boolean(lastProbe?.privacyPresent),
+            privacyReady: Boolean(lastProbe?.privacyReady),
+            candidateLinkCount: Number.isInteger(lastProbe?.candidateLinkCount) ? Math.min(100, Math.max(0, lastProbe.candidateLinkCount)) : 0,
+            uploadComplete: Boolean(lastProbe?.uploadComplete),
+            processingComplete: Boolean(lastProbe?.processingComplete),
+            checksComplete: Boolean(lastProbe?.checksComplete),
+            sawReview,
+        },
     );
 }
 
 async function goThroughChecks(page, privacy, { budgetMs = DEFAULT_NEXT_BUDGET_MS, reachReviewMs } = {}) {
-    await chooseNotMadeForKids(page, false);
+    await chooseNotMadeForKids(page);
 
     const nameSelectors = privacy === 'private'
         ? ['[name="PRIVATE"]']
@@ -732,14 +1124,14 @@ async function clickPublish(page, privacy, { budgetMs = 30_000, warningChecks = 
         const warning = await returnFromStillCheckingWarning(page);
         if (warning?.warning) {
             if (!warning.returned) {
-                throwPublishFailure(PUBLISH_ERROR_CODES.platformError, 'YouTube is still checking the video and the safe Back button was not available');
+                throwYouTubeFailure(PUBLISH_ERROR_CODES.platformError, 'checks', 'checks_warning_back_failed', 'YouTube is still checking the video and the safe Back button was not available');
             }
-            await page.wait({ time: 0.8 });
+            await page.wait({ time: 0.8 + UI_ACTION_SETTLE_SEC });
             continue;
         }
         const readiness = await readWorkflowStep(page);
         if (!readiness?.present) {
-            throwPublishFailure(PUBLISH_ERROR_CODES.platformError, 'YouTube upload dialog closed before publish readiness was confirmed');
+            throwYouTubeFailure(PUBLISH_ERROR_CODES.platformError, 'publishing', 'publish_dialog_closed', 'YouTube upload dialog closed before publish readiness was confirmed');
         }
         const ready = readiness.uploadComplete
             && readiness.processingComplete
@@ -767,11 +1159,11 @@ async function clickPublish(page, privacy, { budgetMs = 30_000, warningChecks = 
             debugPublish('clickPublish: clicked #done-button');
             let returned = false;
             for (let i = 0; i < warningChecks; i += 1) {
-                await page.wait({ time: 0.5 });
+                await page.wait({ time: 0.5 + UI_ACTION_SETTLE_SEC });
                 const afterClick = await returnFromStillCheckingWarning(page);
                 if (!afterClick?.warning) continue;
                 if (!afterClick.returned) {
-                    throwPublishFailure(PUBLISH_ERROR_CODES.platformError, 'YouTube is still checking the video and the safe Back button was not available');
+                    throwYouTubeFailure(PUBLISH_ERROR_CODES.platformError, 'checks', 'checks_warning_back_failed', 'YouTube is still checking the video and the safe Back button was not available');
                 }
                 returned = true;
                 break;
@@ -782,7 +1174,7 @@ async function clickPublish(page, privacy, { budgetMs = 30_000, warningChecks = 
         await page.wait({ time: 0.8 });
     }
     debugPublish(`clickPublish: gave up, last=${JSON.stringify(last)}`);
-    throwPublishFailure(PUBLISH_ERROR_CODES.platformError, `YouTube publish/save button (#done-button) was not clickable (${last?.reason || 'page reported no reason'})`);
+    throwYouTubeFailure(PUBLISH_ERROR_CODES.platformError, 'publishing', 'publish_button_unavailable', `YouTube publish/save button (#done-button) was not clickable (${last?.reason || 'page reported no reason'})`);
 }
 
 async function waitForYouTubePublishResult(page, privacy, expectedVideoId) {
@@ -790,16 +1182,16 @@ async function waitForYouTubePublishResult(page, privacy, expectedVideoId) {
     while (Date.now() < deadline) {
         const result = await page.evaluateWithArgs(`
             (() => {
-                const pageText = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim();
+                const pageText = ((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ').trim();
                 const dlg = document.querySelector('ytcp-uploads-dialog');
-                const text = (dlg?.textContent || '').replace(/\\s+/g, ' ').trim();
+                const text = ((dlg && dlg.textContent) || '').replace(/\\s+/g, ' ').trim();
                 const root = dlg || document;
                 const anchors = [
                         ...Array.from(root.querySelectorAll('a[href]')).map((a) => a.href),
                     ...Array.from(root.querySelectorAll('input, textarea')).map((el) => el.value),
                 ].filter(Boolean);
                 const selected = root.querySelector('[name="PUBLIC"][aria-checked="true"], [name="UNLISTED"][aria-checked="true"], [name="PRIVATE"][aria-checked="true"]');
-                const selectedPrivacy = (selected?.getAttribute('name') || '').toLowerCase();
+                const selectedPrivacy = (selected ? selected.getAttribute('name') : '').toLowerCase();
                 const publicationReceipt = Array.from(document.querySelectorAll('ytcp-dialog, [role="dialog"], [aria-modal="true"]')).some((dialog) => {
                     const receiptText = (dialog.innerText || dialog.textContent || '').replace(/\s+/g, ' ').trim();
                     if (!/video published|published on|视频发布时间|发布于/i.test(receiptText)) return false;
@@ -812,10 +1204,14 @@ async function waitForYouTubePublishResult(page, privacy, expectedVideoId) {
         `, { privacy, expectedVideoId });
         const state = classifyYouTubePublishState(result);
         if (state?.ok) return state;
-        classifyPlatformFailure(PLATFORM, DOMAIN, state, 'YouTube publish failed');
+        classifyPlatformFailure(PLATFORM, DOMAIN, state, 'YouTube publish failed', youtubeFailureDetails('confirmation', 'platform_error_after_publish', true));
         await page.wait({ time: POLL_MS / 1000 });
     }
-    return { unknown: true, message: 'YouTube publish/save clicked but the current video ID was not confirmed before timeout; check YouTube Studio manually.' };
+    return {
+        unknown: true,
+        message: 'YouTube publish/save clicked but the current video ID was not confirmed before timeout; check YouTube Studio manually.',
+        details: youtubeFailureDetails('confirmation', 'publish_receipt_missing', true),
+    };
 }
 
 export const publishCommand = cli({
@@ -853,12 +1249,12 @@ export const publishCommand = cli({
 
         await requireBrowserUploadSupport(page, PLATFORM);
         await page.goto(STUDIO_URL, { waitUntil: 'load', settleMs: 4000 });
+        await ensureUsableYouTubeViewport(page);
         await assertYouTubeLoggedIn(page);
         await openUploadDialog(page);
         await page.protectWindowFromClose?.();
         await setFileInput(page, [input.videoPath], FILE_SELECTORS, PLATFORM);
         await waitForDetailsDialog(page);
-        const currentUpload = await waitForCurrentUploadVideo(page);
 
         const description = buildDescriptionWithTags(input.description, input.tags);
         await fillYouTubeDetails(page, input.title, description);
@@ -867,9 +1263,10 @@ export const publishCommand = cli({
         await goThroughChecks(page, input.privacy, {
             budgetMs: computeNextBudgetMs({ timeoutSec: kwargs.timeout, elapsedMs: Date.now() - startedAt }),
         });
+        const currentUpload = await waitForCurrentUploadVideo(page);
         await clickPublish(page, input.privacy);
         const publishResult = await waitForYouTubePublishResult(page, input.privacy, currentUpload.videoId);
-        if (publishResult.unknown) return unknownResult(PLATFORM, publishResult.message);
+        if (publishResult.unknown) return unknownResult(PLATFORM, publishResult.message, publishResult.details);
 
         page.allowWindowClose?.();
         return successResult(PLATFORM, publishResult.message || 'YouTube publish completed', {
@@ -890,6 +1287,8 @@ export const __test__ = {
     returnFromStillCheckingWarning,
     clickPublish,
     clickAndVerifyYouTubeRadio,
+    continueIdentityVerification,
+    ensureUsableYouTubeViewport,
     classifyYouTubePublishState,
     waitForCurrentUploadVideo,
     waitForYouTubePublishResult,
